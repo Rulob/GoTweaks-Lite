@@ -1410,7 +1410,7 @@
                                     <!-- Min TDP -->
                                     <Grid>
                                         <TextBlock Text="Min TDP" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center"/>
-                                        <TextBlock x:Name="AutoTDPMinValue" Text="8W" FontSize="13" FontWeight="Bold" HorizontalAlignment="Right"/>
+                                        <TextBlock x:Name="AutoTDPMinValue" Text="5W" FontSize="13" FontWeight="Bold" HorizontalAlignment="Right"/>
                                     </Grid>
                                     <Slider x:Name="AutoTDPMinSlider"
                                             Style="{StaticResource ModernSliderStyle}"
@@ -1421,7 +1421,7 @@
                                     <!-- Max TDP -->
                                     <Grid>
                                         <TextBlock Text="Max TDP" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center"/>
-                                        <TextBlock x:Name="AutoTDPMaxValue" Text="30W" FontSize="13" FontWeight="Bold" HorizontalAlignment="Right"/>
+                                        <TextBlock x:Name="AutoTDPMaxValue" Text="35W" FontSize="13" FontWeight="Bold" HorizontalAlignment="Right"/>
                                     </Grid>
                                     <Slider x:Name="AutoTDPMaxSlider"
                                             Style="{StaticResource ModernSliderStyle}"

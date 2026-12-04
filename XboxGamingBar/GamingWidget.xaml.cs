@@ -66,8 +66,8 @@ namespace XboxGamingBar
         public int OverlayLevel { get; set; } = 0;
         public bool? AutoTDPEnabled { get; set; } = null;
         public int AutoTDPTargetFPS { get; set; } = 60;
-        public int AutoTDPMinTDP { get; set; } = 8;
-        public int AutoTDPMaxTDP { get; set; } = 30;
+        public int AutoTDPMinTDP { get; set; } = 5;
+        public int AutoTDPMaxTDP { get; set; } = 35;
     }
 
     /// <summary>
@@ -739,8 +739,8 @@ namespace XboxGamingBar
             autoTDPEnabled = new XboxGamingBar.Data.AutoTDPEnabledProperty(false);
             autoTDPTargetFPS = new XboxGamingBar.Data.AutoTDPTargetFPSProperty(60);
             autoTDPCurrentFPS = new XboxGamingBar.Data.AutoTDPCurrentFPSProperty(0);
-            autoTDPMinTDP = new XboxGamingBar.Data.AutoTDPMinTDPProperty(8);
-            autoTDPMaxTDP = new XboxGamingBar.Data.AutoTDPMaxTDPProperty(30);
+            autoTDPMinTDP = new XboxGamingBar.Data.AutoTDPMinTDPProperty(5);
+            autoTDPMaxTDP = new XboxGamingBar.Data.AutoTDPMaxTDPProperty(35);
             autoTDPPauseWhenUnfocused = new XboxGamingBar.Data.AutoTDPPauseWhenUnfocusedProperty(true);
             autoTDPSpptBoost = new XboxGamingBar.Data.AutoTDPSpptBoostProperty(2);
             autoTDPFpptBoost = new XboxGamingBar.Data.AutoTDPFpptBoostProperty(5);

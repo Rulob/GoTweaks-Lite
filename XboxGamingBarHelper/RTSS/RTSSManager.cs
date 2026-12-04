@@ -155,6 +155,10 @@ namespace XboxGamingBarHelper.RTSS
             };
 
             rtssState = RivatunerStatisticsServerState.NotInstalled;
+
+            // Last layout the widget sent, so a reboot doesn't fall back to the default
+            // 3-column overlay until Game Bar opens.
+            osdConfig.RestoreSaved();
         }
 
         /// <summary>

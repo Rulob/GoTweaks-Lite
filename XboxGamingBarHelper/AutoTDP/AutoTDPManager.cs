@@ -202,8 +202,8 @@ namespace XboxGamingBarHelper.AutoTDP
             enabled = new AutoTDPEnabledProperty(false, this);
             targetFPS = new AutoTDPTargetFPSProperty(60, this);
             currentFPS = new AutoTDPCurrentFPSProperty(0, this);
-            minTDPProperty = new AutoTDPMinTDPProperty(8, this);  // Default 8W
-            maxTDPProperty = new AutoTDPMaxTDPProperty(30, this); // Default 30W
+            minTDPProperty = new AutoTDPMinTDPProperty(5, this);  // Default 5W
+            maxTDPProperty = new AutoTDPMaxTDPProperty(35, this); // Default 35W
             pauseWhenUnfocused = new AutoTDPPauseWhenUnfocusedProperty(true, this);
             spptBoost = new AutoTDPSpptBoostProperty(2, this);  // Same defaults as the widget's
             fpptBoost = new AutoTDPFpptBoostProperty(5, this);  // boost sliders (+2 / +5 W)

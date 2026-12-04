@@ -140,6 +140,8 @@ upstream, and why.
   (a few seconds after the widget opened) caused by reading that value through ADLX every tick.
   1.9.9f: earlier builds read a graphics-only sensor there, so it showed too little (8 W at 26 W
   battery draw).
+- **2.0a.** The overlay keeps your layout (columns, items, order, colours) after a reboot, before
+  Game Bar has opened. AutoTDP's default range is 5-35 W (was 8-30 W) for profiles that have none saved.
 - **Single-file GUI installer** — `GoTweaks-Setup.exe` bundles the package + certificate and runs
   the whole install behind a small progress window (see [Installation](#-installation)).
 
