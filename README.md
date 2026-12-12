@@ -142,6 +142,9 @@ upstream, and why.
   battery draw).
 - **2.0a.** The overlay keeps your layout (columns, items, order, colours) after a reboot, before
   Game Bar has opened. AutoTDP's default range is 5-35 W (was 8-30 W) for profiles that have none saved.
+- **2.1.** The Lenovo driver check asks Lenovo again every time you press Check for updates (it used to
+  repeat the result from startup), retries when Lenovo does not answer, and says so instead of showing
+  an incomplete list as "1 drivers checked".
 - **Single-file GUI installer** — `GoTweaks-Setup.exe` bundles the package + certificate and runs
   the whole install behind a small progress window (see [Installation](#-installation)).
 

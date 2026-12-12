@@ -38,9 +38,30 @@ namespace XboxGamingBarHelper.Services
         private static DriverUpdateResult _lastResult;
         public static DriverUpdateResult LastResult => _lastResult;
 
+        // How long a result may be served without asking Lenovo again. The helper can stay up
+        // for weeks on a handheld that hibernates, so without a limit new drivers never showed.
+        private static readonly TimeSpan CacheLifetime = TimeSpan.FromHours(6);
+
+        /// <summary>The last result if it is complete and recent enough to show as is, else null.</summary>
+        public static DriverUpdateResult FreshResult
+        {
+            get
+            {
+                var last = _lastResult;
+                return last != null && !last.ListIncomplete && string.IsNullOrEmpty(last.FetchError)
+                    && DateTime.UtcNow - last.CheckedAtUtc < CacheLifetime ? last : null;
+            }
+        }
+
+        // The last full driver list from pcsupport, kept so a failed check can still show it.
+        private static List<DriverEntry> _lastCatalog;
+        private static string _lastCatalogMachineType;
+
         // Shared HttpClient — small timeout so a hanging Lenovo endpoint doesn't
         // wedge the helper's pipe thread.
         private static readonly HttpClient _http = CreateHttpClient();
+
+        private const int PcSupportAttempts = 3;
 
         private static HttpClient CreateHttpClient()
         {
@@ -95,17 +116,36 @@ namespace XboxGamingBarHelper.Services
 
                 // Best-effort live fetch. Don't let a slow/blocked Lenovo
                 // endpoint block the widget's response — the HttpClient has
-                // its own 8 s timeout.
+                // its own 12 s timeout.
                 try
                 {
-                    result.Drivers = await TryFetchDriversAsync(result.MachineTypeCode);
-                    result.LiveFetchSucceeded = result.Drivers.Count > 0;
+                    var (drivers, fetchError) = await TryFetchDriversAsync(result.MachineTypeCode);
+                    result.Drivers = drivers;
+                    result.FetchError = fetchError;
+                    result.LiveFetchSucceeded = fetchError.Length == 0;
                 }
                 catch (Exception ex)
                 {
                     Logger.Debug($"Lenovo driver API probe failed: {ex.Message}");
                     result.Drivers = new List<DriverEntry>();
                     result.LiveFetchSucceeded = false;
+                    result.FetchError = ex.Message;
+                }
+
+                if (result.FetchError.Length > 0)
+                {
+                    // Only the sparse LSU fallback (or nothing) came back. Prefer the last full
+                    // list for this machine; otherwise say the list is incomplete.
+                    if (_lastCatalog != null && _lastCatalogMachineType == result.MachineTypeCode)
+                        result.Drivers = _lastCatalog;
+                    else
+                        result.ListIncomplete = true;
+                    Logger.Warn($"Lenovo driver list: pcsupport unavailable ({result.FetchError}); showing {(result.ListIncomplete ? "the LSU fallback" : "the previous list")} with {result.Drivers.Count} entries");
+                }
+                else if (result.Drivers.Count > 0)
+                {
+                    _lastCatalog = result.Drivers;
+                    _lastCatalogMachineType = result.MachineTypeCode;
                 }
 
                 // Once we have the catalog entries, match each one against the
@@ -135,6 +175,7 @@ namespace XboxGamingBarHelper.Services
                 Logger.Warn($"LenovoDriverCheckService.CheckAsync threw: {ex.Message}");
                 result.ErrorMessage = ex.Message;
             }
+            result.CheckedAtUtc = DateTime.UtcNow;
             _lastResult = result;
             return result;
         }
@@ -441,19 +482,28 @@ namespace XboxGamingBarHelper.Services
         /// unrelated laptop. Iterating the family would mix drivers from
         /// completely different machines into the list.
         /// </summary>
-        private static async Task<List<DriverEntry>> TryFetchDriversAsync(string machineTypeCode)
+        /// <returns>The entries, and why pcsupport failed ("" when it answered).</returns>
+        private static async Task<(List<DriverEntry> entries, string error)> TryFetchDriversAsync(string machineTypeCode)
         {
             var entries = new List<DriverEntry>();
-            if (string.IsNullOrWhiteSpace(machineTypeCode)) return entries;
+            if (string.IsNullOrWhiteSpace(machineTypeCode)) return (entries, "machine type unknown");
 
-            // 1) Primary: pcsupport web API (same data the driver-list page shows).
-            var fromPcSupport = await TryFetchDriversFromPcSupportAsync(machineTypeCode);
-            if (fromPcSupport.Count > 0)
+            // 1) Primary: pcsupport web API (same data the driver-list page shows). Retried,
+            // because right after boot or resume the network may not be up yet.
+            string error = "";
+            for (int attempt = 1; attempt <= PcSupportAttempts; attempt++)
             {
-                return fromPcSupport
-                    .OrderBy(e => e.Category ?? "", StringComparer.OrdinalIgnoreCase)
-                    .ThenBy(e => e.Name ?? "", StringComparer.OrdinalIgnoreCase)
-                    .ToList();
+                var (fromPcSupport, attemptError) = await TryFetchDriversFromPcSupportAsync(machineTypeCode);
+                error = attemptError;
+                if (fromPcSupport.Count > 0)
+                {
+                    return (fromPcSupport
+                        .OrderBy(e => e.Category ?? "", StringComparer.OrdinalIgnoreCase)
+                        .ThenBy(e => e.Name ?? "", StringComparer.OrdinalIgnoreCase)
+                        .ToList(), "");
+                }
+                if (error.Length == 0) break; // a valid answer with no drivers: nothing to retry
+                if (attempt < PcSupportAttempts) await Task.Delay(TimeSpan.FromSeconds(2 * attempt));
             }
 
             // 2) Fallback: LSU XML catalog. Win11 then Win10 (older products
@@ -480,7 +530,7 @@ namespace XboxGamingBarHelper.Services
             if (packages == null || packages.Count == 0)
             {
                 Logger.Info($"Lenovo driver catalog: pcsupport returned 0 AND no LSU catalog for MT {machineTypeCode} — user can use the Open Driver Page button.");
-                return entries;
+                return (entries, error);
             }
 
             // Expand each package's per-package XML into a full DriverEntry.
@@ -501,7 +551,7 @@ namespace XboxGamingBarHelper.Services
                 .ThenBy(e => e.Name ?? "", StringComparer.OrdinalIgnoreCase)
                 .ToList();
             Logger.Info($"Lenovo driver catalog: MT {machineTypeCode} via {workingUrl} → {entries.Count} expanded drivers");
-            return entries;
+            return (entries, error);
         }
 
         /// <summary>
@@ -660,10 +710,10 @@ namespace XboxGamingBarHelper.Services
         /// consumer SKU names (8ASP2/8AHP2 for Legion Go 2) return 0 items.
         /// WMI always gives us the MT code so this is fine.
         /// </summary>
-        private static async Task<List<DriverEntry>> TryFetchDriversFromPcSupportAsync(string machineTypeCode)
+        /// <returns>The entries, and a short reason when the request or parse failed ("" on success).</returns>
+        private static async Task<(List<DriverEntry> entries, string error)> TryFetchDriversFromPcSupportAsync(string machineTypeCode)
         {
             var entries = new List<DriverEntry>();
-            if (string.IsNullOrWhiteSpace(machineTypeCode)) return entries;
 
             string url = $"https://pcsupport.lenovo.com/us/en/api/v4/downloads/drivers?productId={machineTypeCode}";
             string body;
@@ -683,32 +733,32 @@ namespace XboxGamingBarHelper.Services
                 if (!response.IsSuccessStatusCode)
                 {
                     Logger.Warn($"pcsupport API: {url} → HTTP {(int)response.StatusCode} {response.ReasonPhrase}");
-                    return entries;
+                    return (entries, $"HTTP {(int)response.StatusCode}");
                 }
                 body = await response.Content.ReadAsStringAsync();
             }
             catch (Exception ex)
             {
                 Logger.Warn($"pcsupport API: request failed — {ex.GetType().Name}: {ex.Message}");
-                return entries;
+                return (entries, ex is TaskCanceledException ? "timed out" : "no connection");
             }
-            if (string.IsNullOrWhiteSpace(body)) return entries;
+            if (string.IsNullOrWhiteSpace(body)) return (entries, "empty response");
 
             try
             {
                 using var doc = JsonDocument.Parse(body);
                 var root = doc.RootElement;
-                if (root.ValueKind != JsonValueKind.Object) return entries;
+                if (root.ValueKind != JsonValueKind.Object) return (entries, "unexpected response");
 
                 if (!root.TryGetProperty("body", out var bodyObj) || bodyObj.ValueKind != JsonValueKind.Object)
                 {
                     Logger.Warn("pcsupport API: response missing 'body' object");
-                    return entries;
+                    return (entries, "unexpected response");
                 }
                 if (!bodyObj.TryGetProperty("DownloadItems", out var items) || items.ValueKind != JsonValueKind.Array)
                 {
                     Logger.Warn("pcsupport API: response missing 'body.DownloadItems' array");
-                    return entries;
+                    return (entries, "unexpected response");
                 }
 
                 foreach (var item in items.EnumerateArray())
@@ -721,8 +771,9 @@ namespace XboxGamingBarHelper.Services
             catch (Exception ex)
             {
                 Logger.Warn($"pcsupport API: JSON parse failed — {ex.Message}");
+                return (new List<DriverEntry>(), "unexpected response");
             }
-            return entries;
+            return (entries, "");
         }
 
         /// <summary>
@@ -1469,6 +1520,11 @@ namespace XboxGamingBarHelper.Services
         public bool LiveFetchSucceeded { get; set; }
         public List<DriverEntry> Drivers { get; set; } = new List<DriverEntry>();
         public string ErrorMessage { get; set; } = "";
+        /// <summary>Why Lenovo's full list (pcsupport) couldn't be read this time; "" when it was.</summary>
+        public string FetchError { get; set; } = "";
+        /// <summary>True when Drivers is only the sparse LSU fallback, not the full list.</summary>
+        public bool ListIncomplete { get; set; }
+        public DateTime CheckedAtUtc { get; set; }
 
         /// <summary>Serializes to the compact JSON shape the widget consumes via pipe.</summary>
         public string ToJson()

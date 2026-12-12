@@ -1430,6 +1430,16 @@ namespace XboxGamingBarHelper
                         try
                         {
                             var result = await Services.LenovoDriverCheckService.CheckAsync();
+                            // The network can take a while after boot: try again later instead of
+                            // settling for the incomplete fallback list.
+                            foreach (var minutes in new[] { 1, 5 })
+                            {
+                                if (result == null || !result.IsLenovo || string.IsNullOrEmpty(result.FetchError)) break;
+                                Logger.Info($"Startup driver probe incomplete ({result.FetchError}); trying again in {minutes} min");
+                                await Task.Delay(TimeSpan.FromMinutes(minutes));
+                                result = Services.LenovoDriverCheckService.FreshResult
+                                    ?? await Services.LenovoDriverCheckService.CheckAsync();
+                            }
                             int updateCount = result?.Drivers?.Count(d => d.UpdateStatus == Services.DriverUpdateStatus.UpdateAvailable) ?? 0;
                             Logger.Info($"Startup driver probe complete — {updateCount} update(s) available out of {result?.Drivers?.Count ?? 0} total");
                             // Mirror the per-update diagnostic from the CheckDriverUpdates pipe

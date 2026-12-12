@@ -214,7 +214,10 @@ namespace XboxGamingBar
 
                 var request = new Windows.Foundation.Collections.ValueSet();
                 request.Add("CheckDriverUpdates", true);
-                var response = await App.SendMessageAsync(request);
+                // Pressing the button always asks Lenovo again (the helper would otherwise
+                // answer from its cache). Long timeout: the helper retries a failed request.
+                request.Add("ForceRefresh", true);
+                var response = await App.SendMessageAsync(request, 75000);
                 if (response == null)
                 {
                     if (DriverUpdatesStatusText != null)
@@ -323,6 +326,8 @@ namespace XboxGamingBar
                 bool isLenovo = GetBool("isLenovo");
                 bool liveFetch = GetBool("liveFetchSucceeded");
                 string error = GetStr("errorMessage");
+                string fetchError = GetStr("fetchError");
+                bool listIncomplete = GetBool("listIncomplete");
 
                 _lastDriverPageUrl = string.IsNullOrEmpty(pageUrl) ? "https://pcsupport.lenovo.com/" : pageUrl;
                 if (DriverUpdatesMachineType != null) DriverUpdatesMachineType.Text = string.IsNullOrEmpty(mt) ? "—" : mt;
@@ -399,7 +404,12 @@ namespace XboxGamingBar
 
                 if (DriverUpdatesStatusText != null)
                 {
-                    if (items.Count > 0)
+                    if (listIncomplete)
+                    {
+                        // Only Lenovo's sparse fallback catalog answered: don't present it as a result.
+                        DriverUpdatesStatusText.Text = $"Couldn't get Lenovo's driver list ({fetchError}). Press Check for updates to try again, or use Open Lenovo driver page.";
+                    }
+                    else if (items.Count > 0)
                     {
                         int upToDate = 0, update = 0, unknown = 0, notInstalled = 0;
                         foreach (var it in items)
@@ -412,7 +422,8 @@ namespace XboxGamingBar
                                 default: unknown++; break;
                             }
                         }
-                        DriverUpdatesStatusText.Text = $"{items.Count} drivers checked — {upToDate} up to date, {update} update available, {notInstalled} not installed, {unknown} unknown.";
+                        DriverUpdatesStatusText.Text = $"{items.Count} drivers checked — {upToDate} up to date, {update} update available, {notInstalled} not installed, {unknown} unknown."
+                            + (fetchError.Length > 0 ? $" Lenovo couldn't be reached just now ({fetchError}), so this is the previous list." : "");
                     }
                     else if (liveFetch)
                     {
@@ -758,7 +769,7 @@ namespace XboxGamingBar
                 if (!App.IsConnected) return;
                 var request = new Windows.Foundation.Collections.ValueSet();
                 request.Add("CheckDriverUpdates", true);
-                var response = await App.SendMessageAsync(request);
+                var response = await App.SendMessageAsync(request, 75000);
                 if (response == null) return;
                 if (response.TryGetValue("DriverUpdateResult", out var payloadObj) && payloadObj is string payload)
                 {

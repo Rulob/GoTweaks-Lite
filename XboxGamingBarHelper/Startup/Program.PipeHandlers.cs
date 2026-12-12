@@ -707,9 +707,9 @@ namespace XboxGamingBarHelper
                     if (forceObj is bool fb) force = fb;
                     else if (forceObj is string fs) bool.TryParse(fs, out force);
                 }
-                var probe = (!force && Services.LenovoDriverCheckService.LastResult != null)
-                    ? Services.LenovoDriverCheckService.LastResult
-                    : await Services.LenovoDriverCheckService.CheckAsync();
+                // Only a complete, recent result is served from the cache.
+                var probe = (force ? null : Services.LenovoDriverCheckService.FreshResult)
+                    ?? await Services.LenovoDriverCheckService.CheckAsync();
                 var json = probe.ToJson();
                 var response = new global::Windows.Foundation.Collections.ValueSet
                 {
@@ -721,7 +721,7 @@ namespace XboxGamingBarHelper
                     responseMsg.RequestId = pipeMsg.RequestId;
                     pipeServer.SendMessage(responseMsg.ToJson());
                 }
-                Logger.Info($"Pipe: CheckDriverUpdates — MT={probe.MachineTypeCode}, BIOS={probe.BiosVersion}, live={probe.LiveFetchSucceeded}, count={probe.Drivers.Count}");
+                Logger.Info($"Pipe: CheckDriverUpdates — MT={probe.MachineTypeCode}, BIOS={probe.BiosVersion}, force={force}, live={probe.LiveFetchSucceeded}, count={probe.Drivers.Count}, fetchError='{probe.FetchError}'");
 
                 // Log each entry flagged UpdateAvailable so we can debug "up to date but
                 // flagged outdated" reports without round-tripping with the user for
