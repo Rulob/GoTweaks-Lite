@@ -1447,7 +1447,7 @@
                                     <Grid>
                                         <StackPanel VerticalAlignment="Center" Margin="0,0,60,0">
                                             <TextBlock Text="Fast response" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap"/>
-                                            <TextBlock Text="Jump to the estimated wattage when FPS is far off target, then fine-tune"
+                                            <TextBlock Text="Jump to the estimated wattage when FPS drops far below target, then fine-tune"
                                                        FontSize="12" Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap"/>
                                         </StackPanel>
                                         <ToggleSwitch x:Name="AutoTDPFastResponseToggle"

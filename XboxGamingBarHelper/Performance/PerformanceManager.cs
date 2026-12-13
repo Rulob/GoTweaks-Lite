@@ -186,6 +186,9 @@ namespace XboxGamingBarHelper.Performance
         /// </summary>
         public float SoCPowerW { get; private set; } = -1f;
 
+        /// <summary>True when <see cref="SoCPowerW"/> is the whole package, not the graphics-only fallback.</summary>
+        public bool SoCPowerIsPackage { get; private set; }
+
         // Created on the first UpdateSoCPower (the sensor thread); null until then.
         private EnergyMeterReader energyMeter;
 
@@ -896,6 +899,7 @@ namespace XboxGamingBarHelper.Performance
             // tick (1.9.9d) crashed the helper natively a few seconds after the feed started on the
             // Legion Go 2 (no managed exception, the process just ended).
             float watts = -1f;
+            bool package = true;
             try
             {
                 energyMeter ??= new EnergyMeterReader();
@@ -911,12 +915,14 @@ namespace XboxGamingBarHelper.Performance
                 else if (gpuHardwareWattageSensor != null && gpuHardwareWattageSensor.Value > 0)
                 {
                     watts = gpuHardwareWattageSensor.Value; // LHM "GPU Core" (graphics only on the Go 2)
+                    package = false;
                 }
             }
             catch (Exception ex)
             {
                 Logger.Debug($"UpdateSoCPower failed: {ex.Message}");
             }
+            SoCPowerIsPackage = package && watts > 0;
             SoCPowerW = watts;
         }
         // Map hardware type → refresh tier. Cheap hardware refreshes every tick; GPU

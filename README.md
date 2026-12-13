@@ -145,6 +145,10 @@ upstream, and why.
 - **2.1.** The Lenovo driver check asks Lenovo again every time you press Check for updates (it used to
   repeat the result from startup), retries when Lenovo does not answer, and says so instead of showing
   an incomplete list as "1 drivers checked".
+- **2.2.** AutoTDP stutters less. It still climbs quickly, but comes down slowly: 1 W at a time once the
+  FPS has held for a few seconds (faster only with clear headroom). It remembers for a while the wattage that was too low instead of testing it
+  over and over. It reads the game's frame times and the chip's real power draw, and no longer lowers
+  the wattage when the target is out of reach and the GPU is the limit.
 - **Single-file GUI installer** — `GoTweaks-Setup.exe` bundles the package + certificate and runs
   the whole install behind a small progress window (see [Installation](#-installation)).
 
@@ -199,10 +203,10 @@ upstream, and why.
   of the helper's ~1 s main loop, and takes bigger steps when FPS is far below target. The Min /
   Max TDP sliders stay inside the device's TDP range (no more 85 W), moving one no longer shifts
   the other's handle, and turning AutoTDP on no longer scrolls its settings out of view.
-- **AutoTDP Fast response** (on by default, switch on the AutoTDP card). When FPS is far from the
-  target, AutoTDP estimates the wattage it needs and jumps there in one step (up to +8 / −6 W),
-  waits ¾ s for it to settle, then fine-tunes as before; it also probes for a lower wattage sooner
-  once on target. Turn it off for the previous, gentler behaviour.
+- **AutoTDP Fast response** (on by default, switch on the AutoTDP card). When FPS is far below the
+  target, AutoTDP estimates the wattage it needs and jumps there in one step (up to +8 W), waits ¾ s
+  for it to settle, then fine-tunes. Turn it off to climb in small steps only. (Since 2.2 it never
+  jumps down.)
 - **Show GoTweaks first in Game Bar** (Legion tab → Game Bar). Puts the widget in Game Bar's
   device-maker slot, left of Home, where Legion Space normally sits, so it opens straight from the
   Game Bar button. Game Bar closes once to apply it; open it again. Turning it off puts the

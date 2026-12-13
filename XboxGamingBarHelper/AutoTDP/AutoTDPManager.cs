@@ -12,9 +12,10 @@ namespace XboxGamingBarHelper.AutoTDP
 {
     /// <summary>
     /// Automatic TDP controller: continuously adjusts TDP (via
-    /// <see cref="PerformanceManager.SetAutoTDP"/>) to track a target FPS, using a conservative
-    /// PID loop with dead-zone hysteresis, FPS-cap probing (finds the minimum TDP that still
-    /// hits target), sweet-spot detection, and ceiling detection (backs off gracefully when the
+    /// <see cref="PerformanceManager.SetAutoTDP"/>) to track a target FPS. It climbs quickly (fast
+    /// jumps plus a PID loop with a dead zone) and comes down slowly, under the rules of
+    /// <see cref="AutoTDPDescentGovernor"/>. Also does sweet-spot detection,
+    /// and ceiling detection (backs off gracefully when the
     /// target FPS is unreachable, e.g. CPU-bound games). Only manages TDP while a game is running,
     /// focused (unless disabled), and the device is in Custom TDP mode.
     /// </summary>
@@ -75,13 +76,19 @@ namespace XboxGamingBarHelper.AutoTDP
 
         // Fast response: when FPS is far off target, estimate the wattage needed and jump there,
         // then let the PID loop below fine-tune. After a jump, sampling pauses briefly so the
-        // frames rendered during the change don't trigger another jump.
+        // frames rendered during the change don't trigger another jump. Upwards only.
         private const double FastSettleMs = 750;
         private const int FastMaxJumpUp = 8;     // W per jump
-        private const int FastMaxJumpDown = 6;   // W per jump
-        private const int FastAtTargetRequired = 3; // decisions at target before probing lower (vs 6)
         private DateTime fastSettleUntil = DateTime.MinValue;
-        private int AtTargetRequired => fastResponse.Value ? FastAtTargetRequired : StableAtTargetRequired;
+
+        // Every step down goes through this.
+        private readonly AutoTDPDescentGovernor descent = new AutoTDPDescentGovernor();
+
+        // FPS comes from RTSS' per-frame times over this window. RTSS' own FPS value only changes
+        // once a second, so deciding on it twice a second meant judging a wattage change by frames
+        // rendered before it.
+        private const double FrameWindowMs = 500;
+        private uint lastFrameTimeBufPos = uint.MaxValue;
 
         // Controller state
         private double integral = 0;
@@ -90,14 +97,12 @@ namespace XboxGamingBarHelper.AutoTDP
         private int consecutiveStableReadings = 0;
         private bool wasActivelyManaging = false; // Track if we were actively managing TDP
 
-        // PID Tuning - conservative increase, aggressive decrease
+        // PID Tuning (climbing only; see AutoTDPDescentGovernor for the way down)
         private const double Kp = 0.15;   // Lower proportional gain for gentler response
         private const double Ki = 0.02;   // Lower integral to avoid overshoot
         private const double Kd = 0.08;   // Good derivative for stability
 
-        // Asymmetric response - slow to increase TDP, quick to decrease
-        private const double IncreaseMultiplier = 0.5;  // Very conservative increase
-        private const double DecreaseMultiplier = 1.0;  // Aggressive decrease to find minimum TDP
+        private const double IncreaseMultiplier = 0.5;  // Conservative increase
 
         // TDP limits (configurable from widget)
         private int minTDP = 4;
@@ -123,12 +128,6 @@ namespace XboxGamingBarHelper.AutoTDP
         // Hysteresis - reduced requirements for decreasing TDP
         private const int StableReadingsRequired = 2;
         private const double DeadZone = 2.0;  // Tighter dead zone
-        private const double UpperDeadZone = 3.0;  // Reduced threshold before decreasing TDP
-
-        // FPS cap detection - probe for power savings when at target
-        private const int StableAtTargetRequired = 6;
-        private int consecutiveAtTarget = 0;
-        private int lastProbeTDP = 0;  // TDP we dropped to during probing
 
         // Sweet spot detection - track TDP history to find optimal value
         private const int TDPHistorySize = 20;  // Track last 20 TDP readings
@@ -231,6 +230,7 @@ namespace XboxGamingBarHelper.AutoTDP
                 if (lastAppliedTDP < minTDP) lastAppliedTDP = minTDP;
                 if (lastAppliedTDP > maxTDP) lastAppliedTDP = maxTDP;
 
+                descent.Reset();
                 ResetCeilingDetectionState(log: true, reason: "TDP limits changed");
             }
 
@@ -361,6 +361,7 @@ namespace XboxGamingBarHelper.AutoTDP
                 currentGamePath = newGamePath;
                 currentGameName = newGameName;
                 gameStartTime = DateTime.Now;
+                descent.Reset();
                 ResetCeilingDetectionState(log: true, reason: "new game detected");
                 Logger.Info($"AutoTDP: New game detected - '{currentGameName}' at {currentGamePath}");
 
@@ -410,6 +411,7 @@ namespace XboxGamingBarHelper.AutoTDP
                     Logger.Info($"AutoTDP: Starting active management, seeding TDP from current value: {actualTDP}W (was {lastAppliedTDP}W)");
                     lastAppliedTDP = actualTDP;
                 }
+                descent.Reset();
             }
             wasActivelyManaging = true;
 
@@ -428,7 +430,7 @@ namespace XboxGamingBarHelper.AutoTDP
             samplesSinceLastDecision++;
 
             // Get current FPS from RTSS
-            int measuredFPS = GetCurrentFPS(runningGame.ProcessId);
+            int measuredFPS = ReadFPS(runningGame.ProcessId, out double recentFPS, out bool hitch);
             if (measuredFPS <= 0)
             {
                 StatusText = "No FPS data";
@@ -446,6 +448,7 @@ namespace XboxGamingBarHelper.AutoTDP
                 Logger.Info($"AutoTDP: Target FPS changed from {lastTargetFPS} to {targetFPS.Value}, resetting FPS history");
                 lastTargetFPS = targetFPS.Value;
                 lastTargetChangeTime = DateTime.Now;
+                descent.Reset();
                 ResetCeilingDetectionState(log: true, reason: "target FPS changed");
                 fpsHistoryCount = 0;
                 fpsHistoryIndex = 0;
@@ -453,7 +456,6 @@ namespace XboxGamingBarHelper.AutoTDP
                 fpsDeltaIndex = 0;
                 lastSmoothedFPS = 0;
                 consecutiveStableReadings = 0;
-                consecutiveAtTarget = 0;
                 StatusText = "Target changed";
                 return;  // Skip this cycle to let things settle
             }
@@ -473,16 +475,16 @@ namespace XboxGamingBarHelper.AutoTDP
             if (fpsHistoryCount >= 6 && currentAverage > 0 && !recentTargetChange)
             {
                 double spikeThreshold = currentAverage * 1.5;
-                if (measuredFPS > spikeThreshold && measuredFPS > currentAverage + 50)
+                if (recentFPS > spikeThreshold && recentFPS > currentAverage + 50)
                 {
-                    Logger.Debug($"AutoTDP: Spike detected - FPS={measuredFPS}, avg={currentAverage:F1} (likely menu, skipping)");
+                    Logger.Debug($"AutoTDP: Spike detected - FPS={recentFPS:F0}, avg={currentAverage:F1} (likely menu, skipping)");
                     StatusText = "Spike detected";
                     return;
                 }
             }
 
             // Add to history for smoothing
-            fpsHistory[fpsHistoryIndex] = measuredFPS;
+            fpsHistory[fpsHistoryIndex] = recentFPS;
             fpsHistoryIndex = (fpsHistoryIndex + 1) % fpsHistory.Length;
             if (fpsHistoryCount < fpsHistory.Length)
             {
@@ -524,6 +526,10 @@ namespace XboxGamingBarHelper.AutoTDP
 
             UpdateCeilingDetection(smoothedFPS, currentTDP, gpuUtil);
 
+            int activeTarget = isCeilingDetected ? effectiveTarget : targetFPS.Value;
+            descent.Observe(now, recentFPS, activeTarget, hitch,
+                performanceManager.SoCPowerIsPackage ? performanceManager.SoCPowerW : -1);
+
             bool shouldMakeDecision = samplesSinceLastDecision >= SamplesPerDecision;
             if (!shouldMakeDecision)
             {
@@ -533,7 +539,28 @@ namespace XboxGamingBarHelper.AutoTDP
 
             int jumpTDP = currentTDP;
             bool jumped = fastResponse.Value && TryFastJump(currentTDP, out jumpTDP);
-            int newTDP = jumped ? jumpTDP : CalculateConservativeTDP(smoothedFPS, predictedFPS, trend, currentTDP, gpuUtil);
+            int newTDP = jumped ? jumpTDP : CalculateClimb(smoothedFPS, predictedFPS, trend, currentTDP);
+            if (newTDP <= currentTDP && descent.ShouldUndo(now))
+            {
+                // The last step down cost frames: OnIncrease below goes back to the wattage before it.
+                newTDP = currentTDP + 1;
+            }
+            if (newTDP > currentTDP)
+            {
+                newTDP = descent.OnIncrease(now, currentTDP, newTDP);
+            }
+            else if (isCeilingDetected && gpuUtil >= 90)
+            {
+                // The target is out of reach and the GPU is the limit: every watt still buys FPS.
+                newTDP = currentTDP;
+            }
+            else
+            {
+                newTDP = descent.Next(now, currentTDP, minTDP, recentFPS, activeTarget, gpuUtil);
+                if (newTDP < currentTDP) descent.OnDecrease(now, currentTDP);
+            }
+            newTDP = Math.Max(minTDP, Math.Min(maxTDP, newTDP));
+            IsProbing = newTDP <= currentTDP && descent.IsWatching(now);
 
             CurrentTDPValue = currentTDP;
             NewTDPValue = newTDP;
@@ -557,7 +584,7 @@ namespace XboxGamingBarHelper.AutoTDP
                     StatusText += $" (sweet:{sweetSpotTDP}W)";
                 }
                 string ceilingInfo = isCeilingDetected ? $", Ceiling(eff={effectiveTarget}, achv≈{achievableFPS:F0})" : "";
-                Logger.Info($"AutoTDP: FPS={measuredFPS} (smooth={smoothedFPS:F1}, pred={predictedFPS:F1}), Trend={trend:F2}, Target={targetFPS.Value}, TDP: {currentTDP}W -> {newTDP}W{ceilingInfo}, SweetSpot={sweetSpotTDP}W@{sweetSpotConfidence}%");
+                Logger.Info($"AutoTDP: FPS={measuredFPS} (smooth={smoothedFPS:F1}, pred={predictedFPS:F1}), Trend={trend:F2}, Target={targetFPS.Value}, TDP: {currentTDP}W -> {newTDP}W{ceilingInfo}, SweetSpot={sweetSpotTDP}W@{sweetSpotConfidence}%, Draw={performanceManager.SoCPowerW:F1}W, GPU={gpuUtil:F0}%, Floor={descent.Floor(now)}W");
                 ApplyTDP(newTDP);
                 lastAppliedTDP = newTDP;
                 consecutiveStableReadings = 0;
@@ -613,12 +640,10 @@ namespace XboxGamingBarHelper.AutoTDP
         }
 
         /// <summary>
-        /// Fast response: if the last two raw FPS samples are both clearly off target, estimate
+        /// Fast response: if the last two FPS samples are both clearly below target, estimate
         /// the wattage that hits the target and return it. Handheld APUs in this range need
         /// roughly 1.5x more power for each 1x more FPS, so the increase uses that exponent plus
-        /// 1 W of margin. The decrease scales only linearly, which deliberately drops less than
-        /// needed and leaves the rest to the probing below. Off while the target is unreachable
-        /// (ceiling mode), where the existing logic already minimizes power.
+        /// 1 W of margin. Never jumps down. Off while the target is unreachable (ceiling mode).
         /// </summary>
         private bool TryFastJump(int currentTDP, out int jumpTDP)
         {
@@ -638,19 +663,12 @@ namespace XboxGamingBarHelper.AutoTDP
             }
 
             double belowGap = Math.Max(4.0, target * 0.07);
-            double aboveGap = Math.Max(6.0, target * 0.12);
 
             if (last < target - belowGap && previous < target - belowGap)
             {
                 if (currentTDP >= maxTDP) return false;
                 double estimate = currentTDP * Math.Pow(target / recent, 1.5) + 1;
                 jumpTDP = Math.Min((int)Math.Ceiling(estimate), currentTDP + FastMaxJumpUp);
-            }
-            else if (last > target + aboveGap && previous > target + aboveGap)
-            {
-                if (currentTDP <= minTDP) return false;
-                double estimate = currentTDP * (target / recent);
-                jumpTDP = Math.Max((int)Math.Round(estimate), currentTDP - FastMaxJumpDown);
             }
             else
             {
@@ -671,7 +689,7 @@ namespace XboxGamingBarHelper.AutoTDP
 
         /// <summary>
         /// After a fast jump: drop the FPS history (it describes the old wattage), clear the
-        /// PID / probing state, and pause sampling for <see cref="FastSettleMs"/>.
+        /// PID state, and pause sampling for <see cref="FastSettleMs"/>.
         /// </summary>
         private void BeginFastSettle()
         {
@@ -683,7 +701,6 @@ namespace XboxGamingBarHelper.AutoTDP
             lastSmoothedFPS = 0;
             integral = 0;
             consecutiveStableReadings = 0;
-            consecutiveAtTarget = 0;
             IsProbing = false;
             samplesSinceLastDecision = 0;
         }
@@ -782,10 +799,8 @@ namespace XboxGamingBarHelper.AutoTDP
 
             for (int i = 0; i < fpsHistoryCount; i++)
             {
-                int age = (fpsHistoryIndex - 1 - i + fpsHistory.Length) % fpsHistory.Length;
-                if (age >= fpsHistoryCount) continue;
-
-                double weight = fpsHistoryCount - age;
+                // i = 0 is the newest sample and weighs most.
+                double weight = fpsHistoryCount - i;
                 weightedSum += fpsHistory[(fpsHistoryIndex - 1 - i + fpsHistory.Length) % fpsHistory.Length] * weight;
                 totalWeight += weight;
             }
@@ -805,15 +820,48 @@ namespace XboxGamingBarHelper.AutoTDP
             return sum / fpsDeltaCount;
         }
 
-        private int GetCurrentFPS(int processId)
+        /// <summary>
+        /// Reads the game's FPS from RTSS. Returns RTSS' own value (for display, 0 = no data).
+        /// </summary>
+        /// <param name="recentFPS">FPS over the last <see cref="FrameWindowMs"/>, leaving out the
+        /// longest frame so a single hitch doesn't look like a lack of power.</param>
+        /// <param name="hitch">Whether a frame in that window took over twice the average.</param>
+        private int ReadFPS(int processId, out double recentFPS, out bool hitch)
         {
+            recentFPS = 0;
+            hitch = false;
             try
             {
                 var appEntries = OSD.GetAppEntries(AppFlags.MASK);
                 var entry = appEntries?.FirstOrDefault(e => e.ProcessId == processId);
                 if (entry != null)
                 {
-                    return (int)entry.InstantaneousFrames;
+                    int fps = (int)entry.InstantaneousFrames;
+                    recentFPS = fps;
+
+                    var buf = entry.StatFrameTimeBuf;
+                    uint pos = entry.StatFrameTimeBufPos;
+                    if (buf != null && buf.Length > 0 && pos != lastFrameTimeBufPos)
+                    {
+                        double sum = 0, longest = 0;
+                        int frames = 0;
+                        while (frames < buf.Length && sum < FrameWindowMs * 1000)
+                        {
+                            double us = buf[(pos + buf.Length - 1 - frames) % buf.Length];
+                            if (us <= 0) break;
+                            sum += us;
+                            longest = Math.Max(longest, us);
+                            frames++;
+                        }
+                        if (frames >= 5 && sum >= FrameWindowMs * 1000)
+                        {
+                            double average = (sum - longest) / (frames - 1);
+                            recentFPS = 1000000.0 / average;
+                            hitch = longest > average * 2;
+                        }
+                    }
+                    lastFrameTimeBufPos = pos;
+                    return fps;
                 }
             }
             catch (Exception ex)
@@ -823,7 +871,10 @@ namespace XboxGamingBarHelper.AutoTDP
             return 0;
         }
 
-        private int CalculateConservativeTDP(double smoothedFPS, double predictedFPS, double trend, int currentTDP, double gpuUtil)
+        /// <summary>
+        /// The fine-tune step upwards: the wattage to climb to, or <paramref name="currentTDP"/>.
+        /// </summary>
+        private int CalculateClimb(double smoothedFPS, double predictedFPS, double trend, int currentTDP)
         {
             // Use effective target when ceiling is detected, otherwise use user target
             int target = isCeilingDetected ? effectiveTarget : targetFPS.Value;
@@ -835,15 +886,7 @@ namespace XboxGamingBarHelper.AutoTDP
             {
                 double achError = achievableFPS - smoothedFPS;
 
-                if (Math.Abs(achError) <= 2.0 && currentTDP > minTDP)
-                {
-                    if (gpuUtil < 90)
-                    {
-                        Logger.Debug($"AutoTDP [PwrOpt]: GPU={gpuUtil:F0}%, trying to reduce TDP from {currentTDP}W");
-                        return currentTDP - 1;
-                    }
-                }
-                else if (achError > 3.0 && currentTDP < optimalCeilingTDP)
+                if (achError > 3.0 && currentTDP < optimalCeilingTDP)
                 {
                     Logger.Debug($"AutoTDP [PwrOpt]: FPS dropped ({smoothedFPS:F1} < {achievableFPS:F1}), restoring TDP");
                     return Math.Min(maxTDP, currentTDP + 1);
@@ -861,8 +904,6 @@ namespace XboxGamingBarHelper.AutoTDP
                 }
             }
 
-            bool atOrAboveTarget = error <= 1.0 && Math.Abs(trend) < 1.0;
-
             double effectiveError = error;
             if (predictedError > error)
             {
@@ -870,64 +911,10 @@ namespace XboxGamingBarHelper.AutoTDP
             }
 
             bool inDeadZone = Math.Abs(error) <= DeadZone;
-            bool inUpperDeadZone = error < -UpperDeadZone;
 
             if (trend < -1.0 && error > -DeadZone)
             {
                 effectiveError = Math.Max(effectiveError, DeadZone + 1);
-                if (IsProbing)
-                {
-                    Logger.Info($"AutoTDP: FPS dropping during probe, canceling probe");
-                    IsProbing = false;
-                    consecutiveAtTarget = 0;
-                }
-            }
-
-            // Handle FPS cap probing - try to find minimum TDP needed
-            if (atOrAboveTarget && !IsProbing)
-            {
-                consecutiveAtTarget++;
-                Logger.Debug($"AutoTDP: At/above target ({smoothedFPS:F1}/{target}), consecutiveAtTarget={consecutiveAtTarget}/{AtTargetRequired}");
-                if (consecutiveAtTarget >= AtTargetRequired && currentTDP > minTDP)
-                {
-                    IsProbing = true;
-                    lastProbeTDP = currentTDP;
-                    int probeTDP = currentTDP - 1;
-                    Logger.Info($"AutoTDP: Stable at/above target, probing lower TDP: {currentTDP}W -> {probeTDP}W");
-                    consecutiveAtTarget = 0;
-                    return probeTDP;
-                }
-            }
-            else if (IsProbing)
-            {
-                if (error > 2.0)
-                {
-                    Logger.Info($"AutoTDP: Probe failed (FPS dropped to {smoothedFPS:F1}), restoring TDP: {currentTDP}W -> {lastProbeTDP}W");
-                    IsProbing = false;
-                    consecutiveAtTarget = 0;
-                    return lastProbeTDP;
-                }
-                else if (error <= 1.0)
-                {
-                    consecutiveAtTarget++;
-                    Logger.Debug($"AutoTDP: Probing, FPS at {smoothedFPS:F1}/{target}, consecutiveAtTarget={consecutiveAtTarget}/{AtTargetRequired / 2}");
-                    if (consecutiveAtTarget >= AtTargetRequired / 2)
-                    {
-                        Logger.Info($"AutoTDP: Probe succeeded at {currentTDP}W, will probe again");
-                        lastProbeTDP = currentTDP;
-                        IsProbing = false;
-                        consecutiveAtTarget = AtTargetRequired - 2;
-                    }
-                    return currentTDP;
-                }
-            }
-            else if (!atOrAboveTarget)
-            {
-                if (consecutiveAtTarget > 0)
-                {
-                    Logger.Debug($"AutoTDP: Below target (FPS={smoothedFPS:F1}, target={target}, trend={trend:F2}), resetting counter");
-                }
-                consecutiveAtTarget = 0;
             }
 
             if (inDeadZone && consecutiveStableReadings >= StableReadingsRequired)
@@ -941,35 +928,14 @@ namespace XboxGamingBarHelper.AutoTDP
             double P = Kp * effectiveError;
 
             integral += effectiveError * dt;
-            integral = Math.Max(-30, Math.Min(30, integral));
+            integral = Math.Max(0, Math.Min(30, integral)); // climbing only
             double I = Ki * integral;
 
             double D = -Kd * trend;
 
             double adjustment = P + I + D;
 
-            if (adjustment > 0)
-            {
-                adjustment *= IncreaseMultiplier;
-                if (IsProbing)
-                {
-                    IsProbing = false;
-                    consecutiveAtTarget = 0;
-                }
-            }
-            else
-            {
-                if (error >= 0 || consecutiveStableReadings < 1)
-                {
-                    adjustment = 0;
-                }
-                else
-                {
-                    adjustment *= DecreaseMultiplier;
-                    double maxDecrease = inUpperDeadZone ? -2.0 : -1.0;
-                    adjustment = Math.Max(adjustment, maxDecrease);
-                }
-            }
+            adjustment = Math.Max(0, adjustment) * IncreaseMultiplier;
 
             // Clearly below target (outside the dead zone): take at least a 1 W step (2 W when far
             // below) instead of waiting for the gentle PID share / integral to build up past 0.5.
@@ -983,12 +949,9 @@ namespace XboxGamingBarHelper.AutoTDP
             // Bigger steps for bigger deficits so a sudden heavy scene is caught in a second or
             // two rather than climbing 1 W at a time.
             int maxIncrease = error >= 15 ? 3 : error >= 8 ? 2 : 1;
-            int maxDecreaseCycle = inUpperDeadZone ? 2 : 1;
-            newTDP = Math.Max(currentTDP - maxDecreaseCycle, Math.Min(currentTDP + maxIncrease, newTDP));
+            newTDP = Math.Min(Math.Min(currentTDP + maxIncrease, newTDP), Math.Max(maxTDP, currentTDP));
 
-            newTDP = Math.Max(minTDP, Math.Min(maxTDP, newTDP));
-
-            Logger.Debug($"AutoTDP: Err={error:F1}, PredErr={predictedError:F1}, Trend={trend:F2}, P={P:F2}, I={I:F2}, D={D:F2}, Adj={adjustment:F2}, Stable={consecutiveStableReadings}, AtTarget={consecutiveAtTarget}");
+            Logger.Debug($"AutoTDP: Err={error:F1}, PredErr={predictedError:F1}, Trend={trend:F2}, P={P:F2}, I={I:F2}, D={D:F2}, Adj={adjustment:F2}, Stable={consecutiveStableReadings}");
 
             return newTDP;
         }
@@ -1002,9 +965,8 @@ namespace XboxGamingBarHelper.AutoTDP
             fpsDeltaIndex = 0;
             lastSmoothedFPS = 0;
             consecutiveStableReadings = 0;
-            consecutiveAtTarget = 0;
             IsProbing = false;
-            lastProbeTDP = 0;
+            descent.Reset();
             lastUpdateTime = DateTime.MinValue;
             samplesSinceLastDecision = 0;
             tdpHistoryCount = 0;
