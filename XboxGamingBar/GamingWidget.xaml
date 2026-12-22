@@ -3039,7 +3039,7 @@
                                                    Foreground="#B9C0CC"
                                                    VerticalAlignment="Center"/>
                                         <TextBlock x:Name="AboutVersionText"
-                                                   Text="2.2"
+                                                   Text="2.3-dev"
                                                    FontSize="14"
                                                    Foreground="{StaticResource SystemAccentBrush}"
                                                    FontWeight="SemiBold"
