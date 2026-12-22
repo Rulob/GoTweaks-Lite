@@ -96,10 +96,6 @@
     <Compile Include="Data\IsForegroundProperty.cs" />
     <Compile Include="Data\MaxCPUStateProperty.cs" />
     <Compile Include="Data\MinCPUStateProperty.cs" />
-    <!-- GPU Clock - DISABLED: Not supported by RyzenAdj on this hardware (returns error -1) -->
-    <!--<Compile Include="Data\LimitGPUClockProperty.cs" />
-    <Compile Include="Data\GPUClockMinProperty.cs" />
-    <Compile Include="Data\GPUClockMaxProperty.cs" />-->
     <Compile Include="Data\CPUEPPProperty.cs" />
     <Compile Include="Data\LosslessScaling\LosslessScalingInstalledProperty.cs" />
     <Compile Include="Data\LosslessScaling\LosslessScalingRunningProperty.cs" />
@@ -163,6 +159,7 @@
     <Compile Include="Data\AutoTDP\AutoTDPProperties.cs" />
     <Compile Include="Data\AutoTDP\AutoTDPFastResponseProperty.cs" />
     <Compile Include="Data\PerGameProfileProperty.cs" />
+    <Compile Include="Data\EgpuProfileProperties.cs" />
     <Compile Include="Data\OSDProperty.cs" />
     <Compile Include="Data\RefreshRatesProperty.cs" />
     <Compile Include="Data\ResolutionProperty.cs" />
@@ -297,9 +294,6 @@
       <DependentUpon>GamingWidget.xaml</DependentUpon>
     </Compile>
     <Compile Include="Features\OSD\GamingWidget.OSDCustomization.cs">
-      <DependentUpon>GamingWidget.xaml</DependentUpon>
-    </Compile>
-    <Compile Include="Features\OSD\GamingWidget.PowerPlans.cs">
       <DependentUpon>GamingWidget.xaml</DependentUpon>
     </Compile>
     <Compile Include="Features\OSD\GamingWidget.PowerPlanApplication.cs">

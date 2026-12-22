@@ -64,10 +64,6 @@ namespace Shared.Data
             }
         }
 
-        //public abstract bool TryGetValue<OutValueType>(out OutValueType value);
-
-        //public abstract bool TrySetValue<InValueType>(InValueType newValue, long updatedTime);
-
         public abstract bool SetValue(object newValue, long updatedTime);
 
         public abstract bool SetValueSilent(object newValue, long updatedTime);

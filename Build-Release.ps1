@@ -26,7 +26,7 @@
     scans release assets for a *.msixbundle file - it doesn't know Setup.exe exists). The loose
     .cer isn't consumed by anything automated (the updater only ever touches the .msixbundle, the
     cert only needs trusting once at first install) - it's kept only for the documented
-    Install-GoTweaks.ps1 source fallback.
+    Install GoTweaks.ps1 source fallback.
     The console `Install GoTweaks.ps1`/`.bat` scripts still live under `Installer/` in the repo
     (useful for local dev-box installs / troubleshooting) but are no longer copied into dist/.
 
@@ -111,11 +111,15 @@ if (-not $bundle) { Fail "No .msixbundle produced under AppPackages." }
 if (-not $SkipBuild -and $bundle.LastWriteTime -lt $buildStart) {
     Fail "The newest bundle ($($bundle.Name), $($bundle.LastWriteTime)) is older than this build - packaging failed. Check the MSBuild output above (MakeAppx errors)."
 }
+$sig = Get-AuthenticodeSignature $bundle.FullName
+if ($sig.Status -eq 'NotSigned') {
+    Fail "Bundle $($bundle.Name) is NOT signed (SignTool may have failed after MakeAppx). Refusing to ship an unsigned bundle."
+}
 $cer = Get-ChildItem $bundle.DirectoryName -Filter *.cer | Select-Object -First 1
 if (-not $cer) { Fail "No .cer next to the bundle ($($bundle.DirectoryName))." }
 
 # Derive a friendly version string from the bundle name (..._<ver>_x64.msixbundle).
-$version = if ($bundle.Name -match '_(\d+\.\d+\.\d+\.\d+)_') { $Matches[1] } else { 'latest' }
+$version = if ($bundle.Name -match '_(\d+\.\d+\.\d+\.\d+)_') { $Matches[1] } else { '0.0.0.0' }
 Write-Host "Bundle:  $($bundle.Name)  (version $version)"
 
 # --- Assemble dist/ -------------------------------------------------
@@ -156,8 +160,11 @@ Get-ChildItem $dist | Select-Object Name, @{n='Size';e={'{0:N0} KB' -f ($_.Lengt
 
 # --- Optional zip (archival only - not needed for a normal release upload) ----
 if ($Zip) {
+    $zipTemp = Join-Path $env:TEMP "GoTweaks_$version.zip"
     $zipPath = Join-Path $dist "GoTweaks_$version.zip"
-    Compress-Archive -Path (Join-Path $dist '*') -DestinationPath $zipPath -Force
+    if (Test-Path $zipTemp) { Remove-Item $zipTemp -Force }
+    Compress-Archive -Path (Join-Path $dist '*') -DestinationPath $zipTemp -Force
+    Move-Item -Path $zipTemp -Destination $zipPath -Force
     Write-Host "Zip: $zipPath" -ForegroundColor Green
 }
 

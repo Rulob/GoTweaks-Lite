@@ -96,9 +96,37 @@ namespace Shared.Utilities
                 }
 
                 var serializer = GetSerializer(typeof(T));
-                using (var writer = new StreamWriter(path))
+                // Atomic write: serialize to a temp file in the same directory, then swap into place
+                // so a crash or Process.Kill() mid-write cannot leave a truncated/corrupt XML file.
+                string tempPath = path + ".tmp." + Guid.NewGuid().ToString("N");
+                try
                 {
-                    serializer.Serialize(writer, obj);
+                    using (var writer = new StreamWriter(tempPath))
+                    {
+                        serializer.Serialize(writer, obj);
+                        writer.Flush();
+                    }
+
+                    if (File.Exists(path))
+                    {
+                        try
+                        {
+                            File.Replace(tempPath, path, null);
+                        }
+                        catch
+                        {
+                            File.Copy(tempPath, path, true);
+                            File.Delete(tempPath);
+                        }
+                    }
+                    else
+                    {
+                        File.Move(tempPath, path);
+                    }
+                }
+                finally
+                {
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
                 }
 
                 return true;

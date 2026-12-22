@@ -16,13 +16,17 @@ namespace XboxGamingBarHelper.RTSS
 
         public override bool SetValue(object newValue, long updatedTime = 0)
         {
+            string previous = Value;
             var result = base.SetValue(newValue, updatedTime);
             if (result && manager != null && newValue is string configString)
             {
-                manager.ParseOSDConfig(configString);
-                if (!string.IsNullOrEmpty(configString))
+                if (!string.Equals(previous, configString, System.StringComparison.Ordinal))
                 {
-                    LocalSettingsHelper.SetValue(SettingsKey, configString);
+                    manager.ParseOSDConfig(configString);
+                    if (!string.IsNullOrEmpty(configString))
+                    {
+                        LocalSettingsHelper.SetValue(SettingsKey, configString);
+                    }
                 }
             }
             return result;

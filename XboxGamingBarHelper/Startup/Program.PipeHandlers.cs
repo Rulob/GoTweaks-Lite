@@ -341,10 +341,18 @@ namespace XboxGamingBarHelper
             {
                 try
                 {
-                    Logger.Info($"Pipe: LaunchUrl request received: {url}");
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    if (!Uri.TryCreate(url, UriKind.Absolute, out Uri parsed)
+                        || (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps))
                     {
-                        FileName = url,
+                        Logger.Warn($"Pipe: Rejected non-http(s) LaunchUrl request: '{url}'");
+                        SendPipeAck(pipeMsg.RequestId, false);
+                        return;
+                    }
+
+                    Logger.Info($"Pipe: LaunchUrl request received: {parsed.AbsoluteUri}");
+                    using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = parsed.AbsoluteUri,
                         UseShellExecute = true
                     });
                     Logger.Info("Pipe: URL launched successfully");
@@ -833,7 +841,7 @@ namespace XboxGamingBarHelper
             catch (Exception ex)
             {
                 Logger.Warn($"Pipe: InstallGoTweaksUpdate threw: {ex.Message}");
-                resultJson = "{\"success\":false,\"message\":\"" + ex.Message.Replace("\"", "'") + "\"}";
+                resultJson = System.Text.Json.JsonSerializer.Serialize(new { success = false, message = ex.Message });
             }
             if (pipeServer != null && pipeServer.IsConnected)
             {
@@ -870,7 +878,7 @@ namespace XboxGamingBarHelper
             catch (Exception ex)
             {
                 Logger.Warn($"Pipe: BatchInstallDrivers threw: {ex.Message}");
-                batchResult = "{\"success\":false,\"message\":\"" + ex.Message.Replace("\"", "'") + "\"}";
+                batchResult = System.Text.Json.JsonSerializer.Serialize(new { success = false, message = ex.Message });
             }
             if (pipeServer != null && pipeServer.IsConnected)
             {
@@ -900,7 +908,7 @@ namespace XboxGamingBarHelper
             catch (Exception ex)
             {
                 Logger.Warn($"Pipe: InstallDriverUpdate threw: {ex.Message}");
-                resultJson = "{\"success\":false,\"message\":\"" + ex.Message.Replace("\"", "'") + "\"}";
+                resultJson = System.Text.Json.JsonSerializer.Serialize(new { success = false, message = ex.Message });
             }
             if (pipeServer != null && pipeServer.IsConnected)
             {
@@ -920,7 +928,7 @@ namespace XboxGamingBarHelper
         {
             try
             {
-                if (performanceManager != null)
+                if (performanceManager != null && !performanceManager.IsAutoTDPActive)
                 {
                     int currentTdp = performanceManager.TDP.Value;
                     Logger.Info($"Pipe: ReapplyTDP request — re-pushing current {currentTdp}W to hardware");

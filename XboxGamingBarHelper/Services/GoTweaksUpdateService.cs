@@ -34,18 +34,23 @@ namespace XboxGamingBarHelper.Services
 
         private static HttpClient CreateHttpClient()
         {
-            try
-            {
-                System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
-                System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)12288; // Tls13
-            }
-            catch { }
             var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
             // GitHub API requires a UA header on every request.
             client.DefaultRequestHeaders.Add("User-Agent", "GoTweaks-UpdateCheck/1.0");
             client.DefaultRequestHeaders.Add("Accept", "application/vnd.github+json");
             return client;
         }
+
+        internal static bool IsTrustedGitHubHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            var h = host.ToLowerInvariant();
+            return h == "github.com" || h.EndsWith(".github.com", StringComparison.Ordinal)
+                || h == "githubusercontent.com" || h.EndsWith(".githubusercontent.com", StringComparison.Ordinal);
+        }
+
+        private static string JsonStatus(bool success, string message) =>
+            JsonSerializer.Serialize(new { success, message });
 
         /// <summary>
         /// Fetches the latest published release from GitHub and compares its
@@ -156,21 +161,19 @@ namespace XboxGamingBarHelper.Services
         {
             // Refuse self-install while updates are disabled (no repo configured).
             if (!UpdateConstants.UpdatesEnabled)
-                return "{\"success\":false,\"message\":\"Updates are disabled (no release repo configured).\"}";
+                return JsonStatus(false, "Updates are disabled (no release repo configured).");
 
             if (string.IsNullOrWhiteSpace(downloadUrl))
-                return "{\"success\":false,\"message\":\"No download URL from GitHub release.\"}";
+                return JsonStatus(false, "No download URL from GitHub release.");
 
             Uri uri;
             try { uri = new Uri(downloadUrl); }
-            catch { return "{\"success\":false,\"message\":\"Invalid URL.\"}"; }
-            if (uri.Scheme != "https")
-                return "{\"success\":false,\"message\":\"Only https URLs are accepted.\"}";
+            catch { return JsonStatus(false, "Invalid URL."); }
+            if (uri.Scheme != Uri.UriSchemeHttps)
+                return JsonStatus(false, "Only https URLs are accepted.");
             // Pin to GitHub — the only host that serves release assets.
-            var host = uri.Host.ToLowerInvariant();
-            bool trusted = host.EndsWith("github.com") || host.EndsWith("githubusercontent.com");
-            if (!trusted)
-                return "{\"success\":false,\"message\":\"Host not allowed: " + host + "\"}";
+            if (!IsTrustedGitHubHost(uri.Host))
+                return JsonStatus(false, "Host not allowed: " + uri.Host);
 
             string fileName = System.IO.Path.GetFileName(uri.LocalPath);
             if (string.IsNullOrWhiteSpace(fileName)) fileName = "gotweaks.msixbundle";
@@ -179,15 +182,18 @@ namespace XboxGamingBarHelper.Services
 
             string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "GoTweaksSelfUpdate");
             try { System.IO.Directory.CreateDirectory(dir); }
-            catch (Exception ex) { return "{\"success\":false,\"message\":\"Temp dir: " + ex.Message.Replace("\"", "'") + "\"}"; }
+            catch (Exception ex) { return JsonStatus(false, "Temp dir: " + ex.Message); }
 
             string target = System.IO.Path.Combine(dir, fileName);
             Logger.Info($"GoTweaksUpdateService: downloading {downloadUrl} -> {target}");
             try
             {
                 using var response = await _http.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead);
+                var finalUri = response.RequestMessage?.RequestUri;
+                if (finalUri != null && (finalUri.Scheme != Uri.UriSchemeHttps || !IsTrustedGitHubHost(finalUri.Host)))
+                    return JsonStatus(false, "Redirected to untrusted host: " + finalUri.Host);
                 if (!response.IsSuccessStatusCode)
-                    return "{\"success\":false,\"message\":\"HTTP " + (int)response.StatusCode + " from GitHub.\"}";
+                    return JsonStatus(false, "HTTP " + (int)response.StatusCode + " from GitHub.");
                 using (var src = await response.Content.ReadAsStreamAsync())
                 using (var dst = System.IO.File.Create(target))
                     await src.CopyToAsync(dst);
@@ -195,7 +201,7 @@ namespace XboxGamingBarHelper.Services
             catch (Exception ex)
             {
                 Logger.Warn($"GoTweaks download failed: {ex.Message}");
-                return "{\"success\":false,\"message\":\"Download failed: " + ex.Message.Replace("\"", "'") + "\"}";
+                return JsonStatus(false, "Download failed: " + ex.Message);
             }
 
             // Kick off the install via PowerShell. Add-AppxPackage blocks for
@@ -214,14 +220,14 @@ namespace XboxGamingBarHelper.Services
                     UseShellExecute = false,
                     CreateNoWindow = true,
                 };
-                System.Diagnostics.Process.Start(psi);
+                using var proc = System.Diagnostics.Process.Start(psi);
                 Logger.Info($"GoTweaks update install started via PowerShell for {target}");
-                return "{\"success\":true,\"message\":\"Installing update — the widget will reload when finished.\"}";
+                return JsonStatus(true, "Installing update — the widget will reload when finished.");
             }
             catch (Exception ex)
             {
                 Logger.Warn($"GoTweaks install launch failed: {ex.Message}");
-                return "{\"success\":false,\"message\":\"Install failed: " + ex.Message.Replace("\"", "'") + "\"}";
+                return JsonStatus(false, "Install failed: " + ex.Message);
             }
         }
 

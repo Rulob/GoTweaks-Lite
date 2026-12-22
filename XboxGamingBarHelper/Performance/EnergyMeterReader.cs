@@ -18,6 +18,8 @@ namespace XboxGamingBarHelper.Performance
         private const string CounterPath = @"\Energy Meter(RAPL_Package0_PKG)\Power";
         private const uint PDH_FMT_DOUBLE = 0x00000200;
         private const uint PDH_FMT_NOCAP100 = 0x00008000;
+        private const uint PDH_CSTATUS_VALID_DATA = 0x00000000;
+        private const uint PDH_CSTATUS_NEW_DATA = 0x00000001;
         private const int MaxFailures = 10;
 
         [StructLayout(LayoutKind.Explicit)]
@@ -42,9 +44,10 @@ namespace XboxGamingBarHelper.Performance
         [DllImport("pdh.dll")]
         private static extern uint PdhCloseQuery(IntPtr query);
 
+        private readonly object _lock = new object();
         private IntPtr query;
         private IntPtr counter;
-        private bool available;
+        private volatile bool available;
         private int failures;
         private bool loggedFirst;
 
@@ -73,59 +76,81 @@ namespace XboxGamingBarHelper.Performance
             catch (Exception ex)
             {
                 Logger.Info($"Energy Meter: unavailable ({ex.GetType().Name}: {ex.Message})");
-                available = false;
+                Dispose();
             }
         }
 
         public bool IsAvailable => available;
 
+        /// <summary>
+        /// Converts a raw Windows Energy Meter PDH counter reading (milliwatts) into watts.
+        /// Returns -1 when the sample is non-positive, NaN/infinite, or out of plausible range.
+        /// </summary>
+        internal static float ConvertRawMilliwattsToWatts(double rawMilliwatts)
+        {
+            if (double.IsNaN(rawMilliwatts) || double.IsInfinity(rawMilliwatts) || rawMilliwatts <= 0)
+                return -1f;
+
+            double watts = rawMilliwatts / 1000.0;
+            return watts > 0 && watts < 500.0 ? (float)watts : -1f;
+        }
+
         /// <summary>Package power in watts, or -1 when unknown.</summary>
         public float ReadWatts()
         {
-            if (!available)
+            lock (_lock)
             {
+                if (!available || query == IntPtr.Zero)
+                {
+                    return -1f;
+                }
+
+                try
+                {
+                    if (PdhCollectQueryData(query) == 0 &&
+                        PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, out _, out var v) == 0 &&
+                        (v.CStatus == PDH_CSTATUS_VALID_DATA || v.CStatus == PDH_CSTATUS_NEW_DATA))
+                    {
+                        float watts = ConvertRawMilliwattsToWatts(v.doubleValue);
+                        if (!loggedFirst && watts > 0)
+                        {
+                            loggedFirst = true;
+                            Logger.Info($"Energy Meter: first reading raw={v.doubleValue:F0} mW -> {watts:F1} W");
+                        }
+                        failures = 0;
+                        return watts;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Debug($"Energy Meter read threw: {ex.Message}");
+                }
+
+                if (++failures >= MaxFailures)
+                {
+                    Logger.Info("Energy Meter: stopped after repeated read failures; SoC power falls back to LHM");
+                    DisposeLocked();
+                }
                 return -1f;
             }
-
-            try
-            {
-                if (PdhCollectQueryData(query) == 0 &&
-                    PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, out _, out var v) == 0 &&
-                    v.CStatus == 0)
-                {
-                    double raw = v.doubleValue;
-                    // The counter reports milliwatts. Guard against a source in watts anyway: a
-                    // handheld package never draws 500 W, and never reads under 0.5 W as milliwatts.
-                    double watts = raw >= 500 ? raw / 1000.0 : raw;
-                    if (!loggedFirst)
-                    {
-                        loggedFirst = true;
-                        Logger.Info($"Energy Meter: first reading raw={raw:F0} -> {watts:F1} W");
-                    }
-                    failures = 0;
-                    return watts > 0 && watts < 500 ? (float)watts : -1f;
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.Debug($"Energy Meter read threw: {ex.Message}");
-            }
-
-            if (++failures >= MaxFailures)
-            {
-                Logger.Info("Energy Meter: stopped after repeated read failures; SoC power falls back to LHM");
-                Dispose();
-            }
-            return -1f;
         }
 
-        public void Dispose()
+        private void DisposeLocked()
         {
             available = false;
             if (query != IntPtr.Zero)
             {
                 try { PdhCloseQuery(query); } catch { }
                 query = IntPtr.Zero;
+                counter = IntPtr.Zero;
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_lock)
+            {
+                DisposeLocked();
             }
         }
     }

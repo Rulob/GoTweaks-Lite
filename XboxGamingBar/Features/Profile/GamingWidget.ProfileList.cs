@@ -23,29 +23,46 @@ namespace XboxGamingBar
             public string Name;
             public string ExePath;
             public bool IsGlobal;
+            public bool IsEgpu;
             public bool Use;
             public PerformanceProfile Values;
         }
 
         private List<HelperProfileEntry> helperProfiles = new List<HelperProfileEntry>();
+        private bool helperEgpuConnected;
+        private string helperEgpuName = "";
+        private bool helperEgpuOverrideActive;
         private bool profileListRefreshQueued;
+        private bool profileListRefreshPending;
 
         /// <summary>
         /// Refreshes the Profiles tab from the helper. Calls within a short window are coalesced
-        /// into one request (game changes and toggles often arrive in bursts).
+        /// into one request (game changes and toggles often arrive in bursts). If another refresh
+        /// is requested while a request is already in flight, one follow-up pass runs immediately
+        /// so post-delete / post-toggle updates are never dropped.
         /// </summary>
         private async void UpdateProfileDisplay()
         {
-            if (profileListRefreshQueued) return;
+            if (profileListRefreshQueued)
+            {
+                profileListRefreshPending = true;
+                return;
+            }
             profileListRefreshQueued = true;
             try
             {
-                await Task.Delay(200);
-                if (App.IsConnected)
+                do
                 {
-                    string json = await RequestStringAsync(Shared.Enums.Function.ProfileList);
-                    if (!string.IsNullOrEmpty(json)) ParseProfileList(json);
+                    profileListRefreshPending = false;
+                    await Task.Delay(200);
+                    if (isUnloading) return;
+                    if (App.IsConnected)
+                    {
+                        string json = await RequestStringAsync(Shared.Enums.Function.ProfileList);
+                        if (!string.IsNullOrEmpty(json)) ParseProfileList(json);
+                    }
                 }
+                while (profileListRefreshPending && !isUnloading);
             }
             catch (Exception ex)
             {
@@ -56,8 +73,10 @@ namespace XboxGamingBar
                 profileListRefreshQueued = false;
             }
 
+            if (isUnloading || Dispatcher == null) return;
             _ = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () =>
             {
+                if (isUnloading) return;
                 try { RenderProfilesTab(); }
                 catch (Exception ex) { Logger.Warn($"Profiles tab render failed: {ex.Message}"); }
             });
@@ -66,6 +85,10 @@ namespace XboxGamingBar
         private void ParseProfileList(string json)
         {
             var root = JsonObject.Parse(json);
+            helperEgpuConnected = root.GetNamedBoolean("egpuConnected", false);
+            helperEgpuName = root.GetNamedString("egpuName", "");
+            helperEgpuOverrideActive = root.GetNamedBoolean("egpuOverrideActive", false);
+
             var list = new List<HelperProfileEntry>();
             foreach (var item in root.GetNamedArray("profiles", new JsonArray()))
             {
@@ -79,6 +102,7 @@ namespace XboxGamingBar
                     Name = o.GetNamedString("name", ""),
                     ExePath = o.GetNamedString("path", ""),
                     IsGlobal = o.GetNamedBoolean("global", false),
+                    IsEgpu = o.GetNamedBoolean("egpu", false),
                     Use = o.GetNamedBoolean("use", false),
                     Values = new PerformanceProfile
                     {
@@ -115,8 +139,12 @@ namespace XboxGamingBar
         {
             if (GlobalProfileTDPModeRow == null) return; // XAML not ready yet
 
-            var global = helperProfiles.FirstOrDefault(p => p.IsGlobal)?.Values ?? new PerformanceProfile();
+            var global = helperProfiles.FirstOrDefault(p => p.IsGlobal && !p.IsEgpu)?.Values ?? new PerformanceProfile();
+            var egpu = helperProfiles.FirstOrDefault(p => p.IsEgpu)?.Values ?? new PerformanceProfile();
             bool isLegion = legionGoDetected?.Value == true;
+            bool egpuConnectedNow = (egpuConnected?.Value == true) || helperEgpuConnected;
+            bool egpuActiveNow = IsEgpuOverrideActive || helperEgpuOverrideActive;
+            string gpuLabel = !string.IsNullOrWhiteSpace(egpuName?.Value) ? egpuName.Value : helperEgpuName;
 
             GlobalProfileTDPModeRow.Visibility = isLegion ? Visibility.Visible : Visibility.Collapsed;
             GlobalProfileTDPModeText.Text = GetProfileTDPModeName(global);
@@ -128,8 +156,39 @@ namespace XboxGamingBar
             GlobalProfilePowerModeText.Text = GetPowerModeShortName(global.OSPowerMode);
             GlobalProfileOverlayLevelText.Text = GetOverlayLevelShortName(global.OverlayLevel);
 
-            // Active game card: only while that game's profile is actually in use.
-            bool perGameInUse = HasValidGame(currentGameName) && (PerGameProfileToggle?.IsOn ?? false);
+            if (EgpuStatusText != null)
+            {
+                if (egpuConnectedNow)
+                {
+                    string namePart = string.IsNullOrWhiteSpace(gpuLabel) ? "eGPU" : gpuLabel;
+                    EgpuStatusText.Text = egpuActiveNow
+                        ? $"Active · {namePart} (game profiles paused)"
+                        : $"Connected · {namePart} (override off)";
+                    EgpuStatusText.Foreground = egpuActiveNow
+                        ? new SolidColorBrush(CurrentAccentColor)
+                        : new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0xB9, 0xC0, 0xCC));
+                }
+                else
+                {
+                    EgpuStatusText.Text = "No eGPU detected (connect via Thunderbolt/USB4)";
+                    EgpuStatusText.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0xA0, 0xA0, 0xA0));
+                }
+            }
+            if (EgpuProfileTDPModeRow != null)
+            {
+                EgpuProfileTDPModeRow.Visibility = isLegion ? Visibility.Visible : Visibility.Collapsed;
+                EgpuProfileTDPModeText.Text = GetProfileTDPModeName(egpu);
+                EgpuProfileTDPText.Text = GetProfileTDPText(egpu);
+                EgpuProfileCPUBoostText.Text = egpu.CPUBoost ? "On" : "Off";
+                EgpuProfileCPUEPPText.Text = $"{egpu.CPUEPP}";
+                EgpuProfileCPUStateText.Text = $"{egpu.MinCPUState}-{egpu.MaxCPUState}%";
+                EgpuProfileFPSLimitText.Text = GetFpsLimitText(egpu);
+                EgpuProfilePowerModeText.Text = GetPowerModeShortName(egpu.OSPowerMode);
+                EgpuProfileOverlayLevelText.Text = GetOverlayLevelShortName(egpu.OverlayLevel);
+            }
+
+            // Active game card: only while that game's profile is actually in use (never during eGPU override).
+            bool perGameInUse = !egpuActiveNow && HasValidGame(currentGameName) && (PerGameProfileToggle?.IsOn ?? false);
             var active = perGameInUse ? FindHelperProfile(currentGameName) : null;
             if (active != null)
             {
@@ -534,9 +593,10 @@ namespace XboxGamingBar
             if (profile.AutoTDPEnabled == true) return $"Auto {profile.AutoTDPTargetFPS} FPS";
             if (legionGoDetected?.Value == true)
             {
-                int modeIndex = Array.IndexOf(DefaultLegionModes, profile.LegionPerformanceMode);
+                int effectiveMode = profile.LegionPerformanceMode == 0 ? 2 : profile.LegionPerformanceMode;
+                int modeIndex = Array.IndexOf(DefaultLegionModes, effectiveMode);
                 if (modeIndex >= 0 && modeIndex < DefaultModeTdpValues.Length) return $"{DefaultModeTdpValues[modeIndex]}W";
-                if (profile.LegionPerformanceMode == 255) return $"{profile.TDP}/{profile.TDPFast}/{profile.TDPPeak}W";
+                if (effectiveMode == 255) return $"{profile.TDP}/{profile.TDPFast}/{profile.TDPPeak}W";
             }
             return $"{profile.TDP}W";
         }

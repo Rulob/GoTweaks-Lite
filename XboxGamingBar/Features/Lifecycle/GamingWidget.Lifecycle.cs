@@ -128,11 +128,33 @@ namespace XboxGamingBar
                 }
             });
 
-            // Stop reconnection timeout timer
+            // Stop reconnection & heartbeat watcher timers
             TearDownStep("reconnection timer", StopReconnectionTimeoutTimer);
+            TearDownStep("heartbeat watcher timer", StopHeartbeatWatcher);
 
-            // Unsubscribe from Lossless Scaling property changes
-            TearDownStep("Lossless Scaling events", () =>
+            // Stop debounce / throttle timers
+            TearDownStep("debounce timers", () =>
+            {
+                customTDPThrottleTimer?.Stop();
+                customTDPThrottleTimer = null;
+                controllerSliderDebounceTimer?.Stop();
+                controllerSliderDebounceTimer = null;
+                fpsLimitDebounceTimer?.Stop();
+                fpsLimitDebounceTimer = null;
+            });
+
+            // Unsubscribe app target tracker
+            TearDownStep("app target tracker", () =>
+            {
+                if (appTargetTracker != null)
+                {
+                    appTargetTracker.SettingChanged -= AppTargetTracker_TargetChanged;
+                    appTargetTracker.TargetChanged -= AppTargetTracker_TargetChanged;
+                }
+            });
+
+            // Unsubscribe from Lossless Scaling & eGPU property changes
+            TearDownStep("Lossless Scaling & eGPU events", () =>
             {
                 if (losslessScalingInstalled != null)
                 {
@@ -142,6 +164,9 @@ namespace XboxGamingBar
                 {
                     losslessScalingRunning.PropertyChanged -= LosslessScalingStatus_PropertyChanged;
                 }
+                if (egpuConnected != null) egpuConnected.PropertyChanged -= EgpuState_PropertyChanged;
+                if (egpuName != null) egpuName.PropertyChanged -= EgpuState_PropertyChanged;
+                if (egpuProfileEnabled != null) egpuProfileEnabled.PropertyChanged -= EgpuState_PropertyChanged;
             });
             Logger.Info("Event handlers unregistered.");
 

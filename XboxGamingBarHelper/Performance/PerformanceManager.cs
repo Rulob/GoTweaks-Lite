@@ -21,11 +21,6 @@ namespace XboxGamingBarHelper.Performance
     {
         private Computer computer;
         private IVisitor updateVisitor;
-        private IntPtr ryzenAdjHandle;
-        public IntPtr RyzenAdjHandle
-        {
-            get { return ryzenAdjHandle; }
-        }
 
         public CPUUsageSensor CPUUsage { get; }
         public CPUClockSensor CPUClock { get; }
@@ -269,7 +264,6 @@ namespace XboxGamingBarHelper.Performance
 
         private System.Timers.Timer currentTdpTimer;
         private string lastTdpString = "";
-        private int consecutiveReadFailures = 0;
 
         // Legion Go support for manufacturer WMI TDP
         private LegionManager legionManager;
@@ -284,17 +278,8 @@ namespace XboxGamingBarHelper.Performance
         // line every tick.
         private long lastAdlxFallbackLogTicksUtc;
 
-        // WinRing0 removed - deprecated TDP method, no longer bundled
-        // private bool winRing0Available;
-        // private const string WinRing0BackupFolder = @"C:\GoTweaks";
-
-        // RyzenAdj lazy loading - only load when user disables Manufacturer WMI
-        private bool ryzenAdjInitialized = false;
-        private bool ryzenAdjInitAttempted = false;
-
         // Thread synchronization locks to prevent race conditions
         private readonly object tdpLock = new object();
-        private readonly object ryzenAdjInitLock = new object();
 
         /// <summary>
         /// Sets the Legion Manager reference for WMI TDP support.
@@ -375,9 +360,7 @@ namespace XboxGamingBarHelper.Performance
         /// </summary>
         public bool IsAnyMetricsConsumerActive => AnyMetricsConsumerActive();
 
-        private const int MaxConsecutiveFailuresBeforeReinit = 5;
         private const double NormalTimerInterval = 2000; // 2 seconds
-        private const double BackoffTimerInterval = 10000; // 10 seconds during failures
         private const int VerificationDelayMs = 500; // Delay before verification read after SetTDP
         private const int TDPDebounceDelayMs = 150; // Debounce delay for rapid TDP changes
 
@@ -385,6 +368,8 @@ namespace XboxGamingBarHelper.Performance
         private System.Threading.Timer tdpDebounceTimer;
         private int pendingTDP = -1; // -1 means no pending TDP
         private readonly object debounceLock = new object();
+        private readonly object currentTdpLock = new object();
+        private readonly object hardwareLock = new object();
 
         // Flag to indicate if hardware detection is complete
         private volatile bool hardwareInitialized = false;
@@ -614,79 +599,13 @@ namespace XboxGamingBarHelper.Performance
             }
         }
 
-        // WinRing0 removed - deprecated TDP method, no longer bundled
-        // /// <summary>
-        // /// Checks if WinRing0 files exist in C:\GoTweaks folder.
-        // /// </summary>
-        // private void CheckWinRing0Availability()
-        // {
-        //     try
-        //     {
-        //         // Check for bundled WinRing0 files in helper's directory
-        //         string helperDir = AppDomain.CurrentDomain.BaseDirectory;
-        //         string dllPath = Path.Combine(helperDir, "WinRing0x64.dll");
-        //         string sysPath = Path.Combine(helperDir, "WinRing0x64.sys");
-        //         string libRyzenAdjPath = Path.Combine(helperDir, "libryzenadj.dll");
-        //
-        //         winRing0Available = File.Exists(dllPath) && File.Exists(sysPath) && File.Exists(libRyzenAdjPath);
-        //
-        //         if (winRing0Available)
-        //         {
-        //             Logger.Info($"WinRing0 files found (bundled) in {helperDir}");
-        //
-        //             // Also copy to backup folder for external access if needed
-        //             try
-        //             {
-        //                 if (!Directory.Exists(WinRing0BackupFolder))
-        //                     Directory.CreateDirectory(WinRing0BackupFolder);
-        //
-        //                 CopyFileIfNewer(dllPath, Path.Combine(WinRing0BackupFolder, "WinRing0x64.dll"));
-        //                 CopyFileIfNewer(sysPath, Path.Combine(WinRing0BackupFolder, "WinRing0x64.sys"));
-        //                 CopyFileIfNewer(libRyzenAdjPath, Path.Combine(WinRing0BackupFolder, "libryzenadj.dll"));
-        //             }
-        //             catch (Exception ex)
-        //             {
-        //                 Logger.Warn($"Could not copy WinRing0 files to backup folder: {ex.Message}");
-        //             }
-        //         }
-        //         else
-        //         {
-        //             Logger.Info($"WinRing0 files not bundled in {helperDir} (WinRing0 TDP method will be hidden)");
-        //         }
-        //     }
-        //     catch (Exception ex)
-        //     {
-        //         winRing0Available = false;
-        //         Logger.Warn($"Error checking WinRing0 availability: {ex.Message}");
-        //     }
-        // }
-
-        private void CopyFileIfNewer(string source, string dest)
-        {
-            if (!File.Exists(source)) return;
-
-            bool needsCopy = !File.Exists(dest);
-            if (!needsCopy)
-            {
-                var sourceInfo = new FileInfo(source);
-                var destInfo = new FileInfo(dest);
-                needsCopy = sourceInfo.Length != destInfo.Length || sourceInfo.LastWriteTimeUtc > destInfo.LastWriteTimeUtc;
-            }
-
-            if (needsCopy)
-            {
-                File.Copy(source, dest, true);
-            }
-        }
-
-
         /// <summary>
         /// Forces a refresh of all hardware sensors, particularly useful after resume from hibernation.
         /// LibreHardwareMonitor caches values that can become stale after hibernation.
         /// </summary>
         public void ForceRefreshHardware()
         {
-            if (computer == null)
+            if (!hardwareInitialized || computer == null)
                 return;
 
             Logger.Info("ForceRefreshHardware: Forcing refresh of all hardware sensors after resume");
@@ -780,18 +699,7 @@ namespace XboxGamingBarHelper.Performance
         {
             base.Update();
 
-            /*if (ryzenAdjHandle != IntPtr.Zero)
-            {
-                Logger.Info($"get_core_clk={RyzenAdj.get_core_clk(ryzenAdjHandle, 0)} get_core_power={RyzenAdj.get_core_power(ryzenAdjHandle, 0)} get_fclk={RyzenAdj.get_fclk(ryzenAdjHandle)} get_gfx_clk={RyzenAdj.get_gfx_clk(ryzenAdjHandle)} get_soc_power={RyzenAdj.get_soc_power(ryzenAdjHandle)} get_socket_power={RyzenAdj.get_socket_power(ryzenAdjHandle)}");
-                var setMaxResult = RyzenAdj.set_max_gfxclk_freq(ryzenAdjHandle, 2000);
-                var setMinResult = RyzenAdj.set_min_gfxclk_freq(ryzenAdjHandle, 1000);
-                //var nan2 = float.NaN;
-                //var setResult = RyzenAdj.set_gfx_clk(ryzenAdjHandle, (uint)nan2);
-
-                Logger.Info($"set_max={setMaxResult} set_min={setMinResult} set={"123"}");
-            }*/
-
-            if (computer == null)
+            if (!hardwareInitialized || computer == null)
                 return;
 
             // When nobody is consuming metrics (sidebar closed, OSD off, no game, AutoTDP
@@ -1071,18 +979,6 @@ namespace XboxGamingBarHelper.Performance
             }
         }
 
-        public int GetTDP()
-        {
-            if (ryzenAdjHandle == IntPtr.Zero)
-            {
-                Logger.Info("RyzenAdj not initialized");
-                return 10;
-            }
-
-            RyzenAdj.refresh_table(ryzenAdjHandle);
-            return (int)RyzenAdj.get_fast_limit(ryzenAdjHandle);
-        }
-
         public void SetTDP(int tdp)
         {
             // Debounce rapid TDP changes to prevent queue buildup
@@ -1226,297 +1122,75 @@ namespace XboxGamingBarHelper.Performance
                 }
             });
         }
-        // WinRing0 removed - deprecated TDP method, no longer bundled
-        // /// <summary>
-        // /// Lazy-loads RyzenAdj when needed. RyzenAdj is deprecated as WinRing0 is no longer bundled.
-        // /// This will only succeed if the user has WinRing0 files in C:\GoTweaks.
-        // /// Copies libryzenadj.dll from app bundle to C:\GoTweaks so all files are together.
-        // /// </summary>
-        // /// <returns>True if RyzenAdj is available</returns>
-        // private bool EnsureRyzenAdjInitialized()
-        // {
-        //     // Lock to prevent double-initialization race condition when multiple threads
-        //     // try to initialize RyzenAdj simultaneously
-        //     lock (ryzenAdjInitLock)
-        //     {
-        //         if (ryzenAdjInitialized)
-        //             return ryzenAdjHandle != IntPtr.Zero;
-        //
-        //         if (ryzenAdjInitAttempted)
-        //             return false; // Already tried and failed
-        //
-        //         ryzenAdjInitAttempted = true;
-        //
-        //         // Check if WinRing0 files are bundled
-        //         if (!winRing0Available)
-        //         {
-        //             Logger.Warn("EnsureRyzenAdjInitialized: WinRing0 files not bundled");
-        //             return false;
-        //         }
-        //
-        //         try
-        //         {
-        //             // Load from helper's bundled directory (all files are together)
-        //             string helperDir = AppDomain.CurrentDomain.BaseDirectory;
-        //             RyzenAdj.LoadFromFolder(helperDir);
-        //             ryzenAdjHandle = RyzenAdj.init_ryzenadj();
-        //
-        //             if (ryzenAdjHandle == IntPtr.Zero)
-        //             {
-        //                 // Get WinRing0 status for diagnostics
-        //                 uint finalStatus = RyzenAdj.GetLastWinRing0Status();
-        //                 string statusDesc = RyzenAdj.GetWinRing0StatusDescription(finalStatus);
-        //                 Logger.Warn($"RyzenAdj initialization failed - WinRing0 status: {finalStatus} ({statusDesc})");
-        //                 return false;
-        //             }
-        //
-        //             RyzenAdj.refresh_table(ryzenAdjHandle);
-        //             var stapm = (int)RyzenAdj.get_stapm_limit(ryzenAdjHandle);
-        //             var fast = (int)RyzenAdj.get_fast_limit(ryzenAdjHandle);
-        //             var slow = (int)RyzenAdj.get_slow_limit(ryzenAdjHandle);
-        //
-        //             if (stapm > 0 && fast > 0 && slow > 0 &&
-        //                 stapm != int.MinValue && fast != int.MinValue && slow != int.MinValue)
-        //             {
-        //                 Logger.Info($"RyzenAdj initialized successfully - STAPM:{stapm}W FAST:{fast}W SLOW:{slow}W");
-        //                 ryzenAdjInitialized = true;
-        //                 return true;
-        //             }
-        //             else
-        //             {
-        //                 Logger.Warn($"RyzenAdj returned invalid values - STAPM:{stapm}W FAST:{fast}W SLOW:{slow}W");
-        //                 return false;
-        //             }
-        //         }
-        //         catch (Exception ex)
-        //         {
-        //             Logger.Error($"RyzenAdj initialization failed: {ex.Message}");
-        //             ryzenAdjHandle = IntPtr.Zero;
-        //             return false;
-        //         }
-        //     }
-        // }
-
-        // WinRing0 removed - deprecated TDP method, no longer bundled
-        // private void ReinitializeRyzenAdj()
-        // {
-        //     // Lock to ensure thread-safe reinitialization
-        //     lock (ryzenAdjInitLock)
-        //     {
-        //         Logger.Info("ReinitializeRyzenAdj: Attempting to reinitialize RyzenAdj handle");
-        //
-        //         // Clean up old handle if it exists
-        //         if (ryzenAdjHandle != IntPtr.Zero)
-        //         {
-        //             try
-        //             {
-        //                 RyzenAdj.cleanup_ryzenadj(ryzenAdjHandle);
-        //                 Logger.Info("ReinitializeRyzenAdj: Old handle cleaned up");
-        //             }
-        //             catch (Exception ex)
-        //             {
-        //                 Logger.Warn($"ReinitializeRyzenAdj: Error cleaning up old handle: {ex.Message}");
-        //             }
-        //         }
-        //
-        //         // Reset flags and try again
-        //         ryzenAdjInitialized = false;
-        //         ryzenAdjInitAttempted = false;
-        //     }
-        //
-        //     // Call outside lock since EnsureRyzenAdjInitialized acquires the same lock
-        //     if (EnsureRyzenAdjInitialized())
-        //     {
-        //         consecutiveReadFailures = 0;
-        //     }
-        // }
-        //
-        // private (int stapm, int fast, int slow) TryReadTdpValues()
-        // {
-        //     RyzenAdj.refresh_table(ryzenAdjHandle);
-        //     var stapm = (int)RyzenAdj.get_stapm_limit(ryzenAdjHandle);
-        //     var fast = (int)RyzenAdj.get_fast_limit(ryzenAdjHandle);
-        //     var slow = (int)RyzenAdj.get_slow_limit(ryzenAdjHandle);
-        //     return (stapm, fast, slow);
-        // }
-        //
-        // private bool AreValuesValid(int stapm, int fast, int slow)
-        // {
-        //     return stapm > 0 && fast > 0 && slow > 0 &&
-        //            stapm != int.MinValue && fast != int.MinValue && slow != int.MinValue;
-        // }
 
         private void UpdateCurrentTDP(object sender, System.Timers.ElapsedEventArgs e)
         {
-            try
+            lock (currentTdpLock)
             {
-                bool legionDetected = legionManager?.LegionGoDetected?.Value ?? false;
-
-                // Priority 1: Legion WMI (Lenovo WMI is the only TDP control method)
-                if (legionDetected && legionManager != null)
+                try
                 {
-                    // Check current performance mode - if not Custom, show mode name instead of TDP values
-                    int performanceMode = legionManager.CurrentPerformanceMode;
-                    if (performanceMode != 255) // Not Custom mode
+                    bool legionDetected = legionManager?.LegionGoDetected?.Value ?? false;
+
+                    // Priority 1: Legion WMI (Lenovo WMI is the only TDP control method)
+                    if (legionDetected && legionManager != null)
                     {
-                        // Mode name only: Lenovo WMI reports the same limits in every preset (37 W
-                        // on the Go 2, checked on device), so they are not the preset's own.
-                        string presetString = LegionManager.GetPerformanceModeName(performanceMode);
-                        if (presetString != lastTdpString)
+                        // Check current performance mode - if not Custom, show mode name instead of TDP values
+                        int performanceMode = legionManager.CurrentPerformanceMode;
+                        if (performanceMode != 255) // Not Custom mode
                         {
-                            Logger.Info($"UpdateCurrentTDP: Mode changed to '{presetString}', sending update");
-                            currentTdp.SetValue(presetString);
-                            lastTdpString = presetString;
+                            // Mode name only: Lenovo WMI reports the same limits in every preset (37 W
+                            // on the Go 2, checked on device), so they are not the preset's own.
+                            string presetString = LegionManager.GetPerformanceModeName(performanceMode);
+                            if (presetString != lastTdpString)
+                            {
+                                Logger.Info($"UpdateCurrentTDP: Mode changed to '{presetString}', sending update");
+                                currentTdp.SetValue(presetString);
+                                lastTdpString = presetString;
+                            }
+                            return;
+                        }
+
+                        // Custom mode - use Legion WMI to get TDP values
+                        var (slow, fast, peak) = legionManager.GetCurrentTDPValues();
+
+                        if (slow.HasValue && fast.HasValue && peak.HasValue)
+                        {
+                            // Update actual hardware limits for OSD display
+                            CurrentSPL = slow.Value;
+                            CurrentSPPT = fast.Value;
+                            CurrentFPPT = peak.Value;
+
+                            var newTdpString = $"SPL:{slow}W SPPL:{fast}W FPPT:{peak}W";
+                            Logger.Debug($"UpdateCurrentTDP (Legion WMI): Read values - {newTdpString}");
+
+                            if (newTdpString != lastTdpString)
+                            {
+                                Logger.Info($"UpdateCurrentTDP: Value changed from '{lastTdpString}' to '{newTdpString}', sending update");
+                                currentTdp.SetValue(newTdpString);
+                                lastTdpString = newTdpString;
+                            }
+
+                            // Keep the master TDP property's (Function.TDP) CACHE in sync with the live
+                            // Custom SPL value, EXCEPT while AutoTDP is actively driving the wattage —
+                            // otherwise AutoTDP's temporary wattage overwrites the profile TDP that
+                            // RestoreProfileTDPIfActive expects to restore when AutoTDP stops.
+                            if (!IsAutoTDPActive && TDP.Value != slow.Value)
+                            {
+                                TDP.SetValueSilent(slow.Value);
+                            }
+                        }
+                        else
+                        {
+                            Logger.Debug("UpdateCurrentTDP (Legion WMI): Could not read all TDP values");
                         }
                         return;
                     }
-
-                    // Custom mode - use Legion WMI to get TDP values
-                    var (slow, fast, peak) = legionManager.GetCurrentTDPValues();
-
-                    if (slow.HasValue && fast.HasValue && peak.HasValue)
-                    {
-                        // Update actual hardware limits for OSD display
-                        CurrentSPL = slow.Value;
-                        CurrentSPPT = fast.Value;
-                        CurrentFPPT = peak.Value;
-
-                        var newTdpString = $"SPL:{slow}W SPPL:{fast}W FPPT:{peak}W";
-                        Logger.Debug($"UpdateCurrentTDP (Legion WMI): Read values - {newTdpString}");
-
-                        if (newTdpString != lastTdpString)
-                        {
-                            Logger.Info($"UpdateCurrentTDP: Value changed from '{lastTdpString}' to '{newTdpString}', sending update");
-                            currentTdp.SetValue(newTdpString);
-                            lastTdpString = newTdpString;
-                        }
-
-                        // Keep the master TDP property's (Function.TDP) CACHE in sync with the live
-                        // Custom SPL value, so a BatchGet on widget reconnect reflects the true SPL
-                        // instead of a stale value frozen at whatever TDP was last explicitly set to.
-                        // MUST be SetValueSilent, not SetValue: TDPProperty.NotifyPropertyChanged
-                        // unconditionally calls Manager.SetTDP(Value), which in Custom mode calls
-                        // ReassertCustomTDP() - re-pushing the CACHED customTDPFast/Peak over WMI.
-                        // SPL changes on every tick of a slider drag, so a plain SetValue() here fired
-                        // that reassert cascade several times a second, racing the real SPPT/FPPT
-                        // writes coming from the boost sliders and stomping them back to stale cached
-                        // values (regression confirmed via on-device helper log: FPPT/SPPT visibly
-                        // reverting to earlier cached numbers seconds after being set to newer ones).
-                        if (TDP.Value != slow.Value)
-                        {
-                            TDP.SetValueSilent(slow.Value);
-                        }
-                    }
-                    else
-                    {
-                        Logger.Debug("UpdateCurrentTDP (Legion WMI): Could not read all TDP values");
-                    }
-                    return;
                 }
-
-                // WinRing0 removed - deprecated TDP method, no longer bundled
-                // RyzenAdj/WinRing0 TDP reading is no longer available
-                return;
-
-                // // Only use RyzenAdj when WinRing0 method is explicitly selected
-                // if (tdpMethod != TdpMethod.WinRing0)
-                // {
-                //     Logger.Debug("UpdateCurrentTDP: TDP method is not WinRing0, skipping RyzenAdj");
-                //     return;
-                // }
-                //
-                // // Initialize RyzenAdj (lazy-load, copies WinRing0 files from C:\GoTweaks)
-                // if (!EnsureRyzenAdjInitialized())
-                // {
-                //     Logger.Debug("UpdateCurrentTDP: RyzenAdj not available");
-                //     return;
-                // }
-                //
-                // Logger.Debug("UpdateCurrentTDP: Reading TDP limits from hardware");
-                //
-                // // Try reading values with retry
-                // var (stapm, fastVal, slowVal) = TryReadTdpValues();
-                //
-                // // If first read fails, retry up to 2 more times with small delay
-                // int retryCount = 0;
-                // while (!AreValuesValid(stapm, fastVal, slowVal) && retryCount < 2)
-                // {
-                //     retryCount++;
-                //     Logger.Debug($"UpdateCurrentTDP: Read attempt {retryCount + 1} failed, retrying...");
-                //     System.Threading.Thread.Sleep(100); // Brief delay before retry
-                //     (stapm, fastVal, slowVal) = TryReadTdpValues();
-                // }
-                //
-                // // Check for invalid values (int.MinValue indicates read failure)
-                // if (!AreValuesValid(stapm, fastVal, slowVal))
-                // {
-                //     consecutiveReadFailures++;
-                //     Logger.Debug($"UpdateCurrentTDP: Invalid values read (STAPM:{stapm}, FAST:{fastVal}, SLOW:{slowVal}), failure count: {consecutiveReadFailures}");
-                //
-                //     // Backoff timer to reduce CPU usage during failures
-                //     if (currentTdpTimer != null && currentTdpTimer.Interval != BackoffTimerInterval)
-                //     {
-                //         currentTdpTimer.Interval = BackoffTimerInterval;
-                //         Logger.Info($"UpdateCurrentTDP: Backing off timer to {BackoffTimerInterval}ms due to failures");
-                //     }
-                //
-                //     // If we've had too many consecutive failures, try reinitializing
-                //     if (consecutiveReadFailures >= MaxConsecutiveFailuresBeforeReinit)
-                //     {
-                //         Logger.Warn($"UpdateCurrentTDP: {consecutiveReadFailures} consecutive read failures, reinitializing RyzenAdj");
-                //         ReinitializeRyzenAdj();
-                //     }
-                //     return;
-                // }
-                //
-                // // Reset failure counter on successful read
-                // if (consecutiveReadFailures > 0)
-                // {
-                //     Logger.Info($"UpdateCurrentTDP: Read succeeded after {consecutiveReadFailures} failures");
-                //     consecutiveReadFailures = 0;
-                //
-                //     // Restore normal timer interval
-                //     if (currentTdpTimer != null && currentTdpTimer.Interval != NormalTimerInterval)
-                //     {
-                //         currentTdpTimer.Interval = NormalTimerInterval;
-                //         Logger.Info($"UpdateCurrentTDP: Restored timer to {NormalTimerInterval}ms");
-                //     }
-                // }
-                //
-                // // Update actual hardware limits for OSD display
-                // // RyzenAdj: STAPM=SPL (base), SLOW=SPPT, FAST=FPPT
-                // CurrentSPL = stapm;
-                // CurrentSPPT = slowVal;
-                // CurrentFPPT = fastVal;
-                //
-                // // Only show limits (power consumption methods not working on this hardware)
-                // var newTdpStringRyzen = $"STAPM:{stapm}W FAST:{fastVal}W SLOW:{slowVal}W";
-                // Logger.Debug($"UpdateCurrentTDP: Read values - {newTdpStringRyzen}");
-                //
-                // // Only update if value has changed to reduce IPC traffic
-                // if (newTdpStringRyzen != lastTdpString)
-                // {
-                //     Logger.Info($"UpdateCurrentTDP: Value changed from '{lastTdpString}' to '{newTdpStringRyzen}', sending update");
-                //     currentTdp.SetValue(newTdpStringRyzen);
-                //     lastTdpString = newTdpStringRyzen;
-                // }
-                // else
-                // {
-                //     Logger.Debug($"UpdateCurrentTDP: Value unchanged ({newTdpStringRyzen}), skipping update");
-                // }
-            }
-            catch (Exception ex)
-            {
-                consecutiveReadFailures++;
-                Logger.Error($"Error updating current TDP: {ex.Message}");
-                Logger.Error($"Stack trace: {ex.StackTrace}");
-
-                // WinRing0 removed - RyzenAdj no longer used
-                // if (consecutiveReadFailures >= MaxConsecutiveFailuresBeforeReinit)
-                // {
-                //     Logger.Warn($"UpdateCurrentTDP: {consecutiveReadFailures} consecutive failures with exceptions, reinitializing RyzenAdj");
-                //     ReinitializeRyzenAdj();
-                // }
+                catch (Exception ex)
+                {
+                    Logger.Error($"Error updating current TDP: {ex.Message}");
+                    Logger.Error($"Stack trace: {ex.StackTrace}");
+                }
             }
         }
 
@@ -1579,7 +1253,7 @@ namespace XboxGamingBarHelper.Performance
             {
                 Logger.Info("PerformanceManager: Disposing resources");
 
-                // Stop and dispose the timer
+                // Stop and dispose the timers
                 if (currentTdpTimer != null)
                 {
                     currentTdpTimer.Stop();
@@ -1589,37 +1263,37 @@ namespace XboxGamingBarHelper.Performance
                     Logger.Info("PerformanceManager: Timer disposed");
                 }
 
-                // Clean up RyzenAdj handle
-                if (ryzenAdjHandle != IntPtr.Zero)
+                lock (debounceLock)
                 {
-                    try
-                    {
-                        RyzenAdj.cleanup_ryzenadj(ryzenAdjHandle);
-                        Logger.Info("PerformanceManager: RyzenAdj handle cleaned up");
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.Warn($"PerformanceManager: Error cleaning up RyzenAdj: {ex.Message}");
-                    }
-                    ryzenAdjHandle = IntPtr.Zero;
+                    tdpDebounceTimer?.Dispose();
+                    tdpDebounceTimer = null;
+                }
+
+                if (legionManager != null)
+                {
+                    legionManager.CustomTDPApplied -= OnLegionCustomTDPApplied;
                 }
 
                 energyMeter?.Dispose();
                 energyMeter = null;
 
                 // Dispose LibreHardwareMonitor computer
-                if (computer != null)
+                lock (hardwareLock)
                 {
-                    try
+                    hardwareInitialized = false;
+                    if (computer != null)
                     {
-                        computer.Close();
-                        Logger.Info("PerformanceManager: LibreHardwareMonitor closed");
+                        try
+                        {
+                            computer.Close();
+                            Logger.Info("PerformanceManager: LibreHardwareMonitor closed");
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Warn($"PerformanceManager: Error closing LibreHardwareMonitor: {ex.Message}");
+                        }
+                        computer = null;
                     }
-                    catch (Exception ex)
-                    {
-                        Logger.Warn($"PerformanceManager: Error closing LibreHardwareMonitor: {ex.Message}");
-                    }
-                    computer = null;
                 }
             }
 

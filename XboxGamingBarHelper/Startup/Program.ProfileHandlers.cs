@@ -102,6 +102,7 @@ namespace XboxGamingBarHelper
             {
                 Logger.Info($"Saving {settingName} to profile {profileManager.CurrentProfile.GameId.Name}");
                 edit(profileManager.CurrentProfile);
+                KeepGlobalProfileInSync();
             }
             else
             {
@@ -359,10 +360,85 @@ namespace XboxGamingBarHelper
             // GlobalProfile field stays stale since GameProfile is a struct.
             profileManager.RefreshGlobalProfile();
 
-            profileManager.CurrentProfile.SetValue(profileManager.GlobalProfile);
+            // GameProfile.Equals compares only GameId, so SetValue skips updating when
+            // CurrentProfile already has the Global GameId. Force-update the struct copy
+            // silently (we apply all settings explicitly right below).
+            profileManager.CurrentProfile.SetValueSilent(profileManager.GlobalProfile);
 
             ApplyPerformanceSettings(profileManager.GlobalProfile, defaultToCustom: false);
             profileManager.PerGameProfile.SetValue(false);
+        }
+
+        /// <summary>
+        /// Activates the eGPU Global Profile (overriding undocked Global and all per-game profiles).
+        /// Must be called within lock (profileApplicationLock) and isApplyingProfile = true.
+        /// </summary>
+        private static void RestoreEgpuGlobalProfileSettings()
+        {
+            profileManager.RefreshEgpuGlobalProfile();
+            profileManager.CurrentProfile.SetValueSilent(profileManager.EgpuGlobalProfile);
+            ApplyPerformanceSettings(profileManager.EgpuGlobalProfile, defaultToCustom: false);
+            profileManager.PerGameProfile.ForceSetValue(false);
+        }
+
+        /// <summary>
+        /// Handles eGPU hot-plug / hot-unplug or toggling the eGPU Global Profile override.
+        /// Entering override switches straight to eGPU Global and pauses all game profiles;
+        /// leaving override restores the running game's profile (if active) or undocked Global.
+        /// </summary>
+        private static void OnEgpuOverrideStateChanged(object sender, PropertyChangedEventArgs e)
+        {
+            if (profileManager == null) return;
+
+            lock (profileApplicationLock)
+            {
+                if (isApplyingProfile)
+                {
+                    Logger.Debug("Skipping OnEgpuOverrideStateChanged - already applying profile");
+                    return;
+                }
+
+                try
+                {
+                    isApplyingProfile = true;
+                    GameProfile.FlushAllPendingWrites();
+
+                    if (profileManager.IsEgpuOverrideActive)
+                    {
+                        if (!profileManager.CurrentProfile.IsEgpuGlobalProfile)
+                        {
+                            Logger.Info($"eGPU Global Profile override active ('{profileManager.EgpuName.Value}') — switching from '{profileManager.CurrentProfile.GameId.Name}' to eGPU Global");
+                            RestoreEgpuGlobalProfileSettings();
+                        }
+                    }
+                    else if (profileManager.CurrentProfile.IsEgpuGlobalProfile)
+                    {
+                        Logger.Info("eGPU Global Profile override ended — restoring undocked profile");
+                        if (systemManager != null && systemManager.RunningGame.Value.IsValid()
+                            && profileManager.TryGetProfile(systemManager.RunningGame.Value.GameId, out var runningGameProfile)
+                            && runningGameProfile.Use)
+                        {
+                            Logger.Info($"Restoring active per-game profile for {systemManager.RunningGame.Value.GameId}");
+                            profileManager.CurrentProfile.SetValueSilent(runningGameProfile);
+                            profileManager.PerGameProfile.ForceSetValue(true);
+                            ApplyPerformanceSettings(runningGameProfile, defaultToCustom: true);
+                        }
+                        else
+                        {
+                            RestoreGlobalProfileSettings();
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error(ex, $"OnEgpuOverrideStateChanged failed: {ex.Message}");
+                }
+                finally
+                {
+                    profileSwitchTime = DateTime.UtcNow;
+                    isApplyingProfile = false;
+                }
+            }
         }
 
         private static void CurrentProfile_PropertyChanged(object sender, PropertyChangedEventArgs e)
@@ -378,7 +454,7 @@ namespace XboxGamingBarHelper
                     return;
                 }
 
-                if (profileManager.CurrentProfile.Use || profileManager.CurrentProfile.IsGlobalProfile)
+                if (profileManager.CurrentProfile.Use || profileManager.CurrentProfile.IsAnyGlobalProfile)
                 {
                     try
                     {
@@ -404,89 +480,106 @@ namespace XboxGamingBarHelper
 
         private static void PerGameProfile_PropertyChanged(object sender, PropertyChangedEventArgs e)
         {
-            // Prevent reentrant profile handling
-            if (isApplyingProfile)
+            lock (profileApplicationLock)
             {
-                Logger.Debug("Skipping PerGameProfile_PropertyChanged - already applying profile");
-                return;
-            }
-
-            try
-            {
-                isApplyingProfile = true;
-                GameProfile gameProfile;
-                if (profileManager.PerGameProfile)
+                // Prevent reentrant profile handling
+                if (isApplyingProfile)
                 {
-                    // Don't enable per-game profile if there's no valid game running
-                    // This prevents race conditions when game closes and stale PerGameProfile=true arrives
-                    if (!systemManager.RunningGame.Value.IsValid())
+                    Logger.Debug("Skipping PerGameProfile_PropertyChanged - already applying profile");
+                    return;
+                }
+
+                try
+                {
+                    isApplyingProfile = true;
+                    if (profileManager.IsEgpuOverrideActive)
                     {
-                        Logger.Info("Ignoring PerGameProfile=true - no valid game running (stale message)");
+                        Logger.Info("Ignoring PerGameProfile toggle while eGPU Global Profile override is active");
+                        if (!profileManager.CurrentProfile.IsEgpuGlobalProfile)
+                        {
+                            RestoreEgpuGlobalProfileSettings();
+                        }
+                        else if (profileManager.PerGameProfile.Value)
+                        {
+                            profileManager.PerGameProfile.ForceSetValue(false);
+                        }
                         return;
                     }
 
-                    if (!profileManager.TryGetProfile(systemManager.RunningGame.Value.GameId, out gameProfile))
+                    GameProfile gameProfile;
+                    if (profileManager.PerGameProfile)
                     {
-                        gameProfile = profileManager.AddNewProfile(systemManager.RunningGame.Value.GameId);
-                    }
-                    Logger.Info($"Enable per-game profile for {systemManager.RunningGame.Value.GameId}");
-                    gameProfile.Use = true;
-
-                    // Make it the current profile and apply its settings (CurrentProfile_PropertyChanged
-                    // is blocked by isApplyingProfile). A new game profile with no saved mode starts in Custom.
-                    profileManager.CurrentProfile.SetValue(gameProfile);
-                    ApplyPerformanceSettings(gameProfile, defaultToCustom: true);
-                }
-                else
-                {
-                    // Don't disable per-game profile if a game with an active profile is still running
-                    // This prevents race conditions when widget sends stale PerGameProfile=false
-                    if (systemManager.RunningGame.Value.IsValid())
-                    {
-                        // Check if the current profile matches the running game (or a similar name variant)
-                        var currentProfile = profileManager.CurrentProfile;
-                        if (currentProfile != null && currentProfile != profileManager.GlobalProfile && currentProfile.Use)
+                        // Don't enable per-game profile if there's no valid game running
+                        // This prevents race conditions when game closes and stale PerGameProfile=true arrives
+                        if (!systemManager.RunningGame.Value.IsValid())
                         {
-                            var runningGameName = systemManager.RunningGame.Value.GameId.Name ?? "";
-                            var profileName = currentProfile.GameId.Name ?? "";
+                            Logger.Info("Ignoring PerGameProfile=true - no valid game running (stale message)");
+                            return;
+                        }
 
-                            // Check for exact match or name variants (e.g., "Game: Title" vs "Game Title")
-                            bool isSameGame = string.Equals(runningGameName, profileName, StringComparison.OrdinalIgnoreCase) ||
-                                              runningGameName.Replace(":", "").Replace("  ", " ").Trim().Equals(
-                                                  profileName.Replace(":", "").Replace("  ", " ").Trim(),
-                                                  StringComparison.OrdinalIgnoreCase);
+                        if (!profileManager.TryGetProfile(systemManager.RunningGame.Value.GameId, out gameProfile))
+                        {
+                            gameProfile = profileManager.AddNewProfile(systemManager.RunningGame.Value.GameId);
+                        }
+                        Logger.Info($"Enable per-game profile for {systemManager.RunningGame.Value.GameId}");
+                        gameProfile.Use = true;
 
-                            if (isSameGame)
+                        // Make it the current profile and apply its settings (CurrentProfile_PropertyChanged
+                        // is blocked by isApplyingProfile). A new game profile with no saved mode starts in Custom.
+                        profileManager.CurrentProfile.SetValueSilent(gameProfile);
+                        ApplyPerformanceSettings(gameProfile, defaultToCustom: true);
+                    }
+                    else
+                    {
+                        // Don't disable per-game profile if a game with an active profile is still running
+                        // This prevents race conditions when widget sends stale PerGameProfile=false
+                        if (systemManager.RunningGame.Value.IsValid())
+                        {
+                            // Check if the current profile matches the running game (or a similar name variant)
+                            var currentProfile = profileManager.CurrentProfile;
+                            if (currentProfile != null && currentProfile != profileManager.GlobalProfile && currentProfile.Use)
                             {
-                                // Only ignore if this is likely a stale message from a recent game
-                                // transition (within 2 seconds). Otherwise, honor the user's explicit
-                                // toggle and restore global settings.
-                                double secondsSinceSwitch = (DateTime.UtcNow - profileSwitchTime).TotalSeconds;
-                                if (secondsSinceSwitch < 2)
+                                var runningGameName = systemManager.RunningGame.Value.GameId.Name ?? "";
+                                var profileName = currentProfile.GameId.Name ?? "";
+
+                                // Check for exact match or name variants (e.g., "Game: Title" vs "Game Title")
+                                bool isSameGame = string.Equals(runningGameName, profileName, StringComparison.OrdinalIgnoreCase) ||
+                                                  runningGameName.Replace(":", "").Replace("  ", " ").Trim().Equals(
+                                                      profileName.Replace(":", "").Replace("  ", " ").Trim(),
+                                                      StringComparison.OrdinalIgnoreCase);
+
+                                if (isSameGame)
                                 {
-                                    Logger.Info($"Ignoring stale PerGameProfile=false - game '{runningGameName}' still running, recent switch {secondsSinceSwitch:F1}s ago");
-                                    return;
+                                    // Only ignore if this is likely a stale message from a recent game
+                                    // transition (within 2 seconds). Otherwise, honor the user's explicit
+                                    // toggle and restore global settings.
+                                    double secondsSinceSwitch = (DateTime.UtcNow - profileSwitchTime).TotalSeconds;
+                                    if (secondsSinceSwitch < 2)
+                                    {
+                                        Logger.Info($"Ignoring stale PerGameProfile=false - game '{runningGameName}' still running, recent switch {secondsSinceSwitch:F1}s ago");
+                                        return;
+                                    }
+                                    Logger.Info($"Honoring PerGameProfile=false while game '{runningGameName}' is running (user toggle, {secondsSinceSwitch:F1}s since last switch)");
+                                    // Fall through to disable per-game profile and restore global settings
                                 }
-                                Logger.Info($"Honoring PerGameProfile=false while game '{runningGameName}' is running (user toggle, {secondsSinceSwitch:F1}s since last switch)");
-                                // Fall through to disable per-game profile and restore global settings
                             }
                         }
-                    }
 
-                    if (profileManager.TryGetProfile(systemManager.RunningGame.Value.GameId, out gameProfile))
-                    {
-                        gameProfile.Use = false;
+                        if (profileManager.TryGetProfile(systemManager.RunningGame.Value.GameId, out gameProfile))
+                        {
+                            gameProfile.Use = false;
+                        }
+                        // Restore global profile and apply all its settings (TDP, AutoTDP, etc.)
+                        // CurrentProfile_PropertyChanged is blocked by isApplyingProfile, so we
+                        // must apply settings explicitly here
+                        RestoreGlobalProfileSettings();
                     }
-                    // Restore global profile and apply all its settings (TDP, AutoTDP, etc.)
-                    // CurrentProfile_PropertyChanged is blocked by isApplyingProfile, so we
-                    // must apply settings explicitly here
-                    RestoreGlobalProfileSettings();
                 }
-            }
-            finally
-            {
-                profileSwitchTime = DateTime.UtcNow;
-                isApplyingProfile = false;
+                finally
+                {
+                    profileSwitchTime = DateTime.UtcNow;
+                    isApplyingProfile = false;
+                }
             }
         }
 
@@ -536,26 +629,36 @@ namespace XboxGamingBarHelper
 
             var profile = profileManager.CurrentProfile;
 
-            if (sender == autoTDPManager?.Enabled)
+            if (ReferenceEquals(sender, autoTDPManager?.Enabled))
             {
                 profile.AutoTDPEnabled = autoTDPManager.Enabled.Value;
+                if (!autoTDPManager.Enabled.Value)
+                {
+                    ResetAutoTDPIdleTimer();
+                }
             }
-            else if (sender == autoTDPManager?.TargetFPS)
+            else if (ReferenceEquals(sender, autoTDPManager?.TargetFPS))
             {
                 profile.AutoTDPTargetFPS = autoTDPManager.TargetFPS.Value;
             }
-            else if (sender == autoTDPManager?.MinTDP)
+            else if (ReferenceEquals(sender, autoTDPManager?.MinTDP))
             {
                 profile.AutoTDPMinTDP = autoTDPManager.MinTDP.Value;
             }
-            else if (sender == autoTDPManager?.MaxTDP)
+            else if (ReferenceEquals(sender, autoTDPManager?.MaxTDP))
             {
                 profile.AutoTDPMaxTDP = autoTDPManager.MaxTDP.Value;
             }
-            else if (sender == autoTDPManager?.PauseWhenUnfocused)
+            else if (ReferenceEquals(sender, autoTDPManager?.PauseWhenUnfocused))
             {
                 profile.AutoTDPPauseWhenUnfocused = autoTDPManager.PauseWhenUnfocused.Value;
             }
+            else
+            {
+                return;
+            }
+
+            KeepGlobalProfileInSync();
         }
 
         private static void RunningGame_PropertyChanged(object sender, PropertyChangedEventArgs e)
@@ -564,69 +667,86 @@ namespace XboxGamingBarHelper
             // Wrap in try/catch in the caller so PresentMon faults never break profile flow.
             OnRunningGameChangedForPresentMon();
 
-            // Prevent reentrant profile handling
-            if (isApplyingProfile)
+            lock (profileApplicationLock)
             {
-                Logger.Debug("Skipping RunningGame_PropertyChanged - already applying profile");
-                return;
-            }
-
-            try
-            {
-                isApplyingProfile = true;
-                if (systemManager.RunningGame.Value.IsValid())
+                // Prevent reentrant profile handling
+                if (isApplyingProfile)
                 {
-                    bool gameHasActiveProfile = false;
-                    if (profileManager.TryGetProfile(systemManager.RunningGame.Value.GameId, out var runningGameProfile))
+                    Logger.Debug("Skipping RunningGame_PropertyChanged - already applying profile");
+                    return;
+                }
+
+                try
+                {
+                    isApplyingProfile = true;
+                    if (profileManager.IsEgpuOverrideActive)
                     {
-                        if (runningGameProfile.Use)
+                        if (!profileManager.CurrentProfile.IsEgpuGlobalProfile)
                         {
-                            Logger.Info($"Game {systemManager.RunningGame.GameId} has per-game profile in use.");
-                            profileManager.CurrentProfile.SetValue(runningGameProfile);
-                            gameHasActiveProfile = true;
-
-                            // Notify widget that per-game profile is active.
-                            // The widget may not auto-enable (e.g., disabled preference stored locally),
-                            // so the helper must assert this to keep both sides in sync.
-                            profileManager.PerGameProfile.ForceSetValue(true);
-
-                            // Apply all settings explicitly. CurrentProfile_PropertyChanged is blocked
-                            // by isApplyingProfile, so we must apply here (same as PerGameProfile_PropertyChanged).
-                            ApplyPerformanceSettings(runningGameProfile, defaultToCustom: true);
-
-                            Logger.Info($"Applied per-game profile settings for {systemManager.RunningGame.Value.GameId.Name}: TDP={runningGameProfile.TDP}");
+                            Logger.Info("eGPU Global Profile override active — applying eGPU Global instead of game/undocked profile");
+                            RestoreEgpuGlobalProfileSettings();
                         }
                         else
                         {
-                            Logger.Info($"Game {systemManager.RunningGame.GameId} has per-game profile but not in use.");
+                            Logger.Info($"eGPU Global Profile override active — ignoring game change ({systemManager.RunningGame.GameId})");
+                        }
+                        return;
+                    }
+
+                    if (systemManager.RunningGame.Value.IsValid())
+                    {
+                        bool gameHasActiveProfile = false;
+                        if (profileManager.TryGetProfile(systemManager.RunningGame.Value.GameId, out var runningGameProfile))
+                        {
+                            if (runningGameProfile.Use)
+                            {
+                                Logger.Info($"Game {systemManager.RunningGame.GameId} has per-game profile in use.");
+                                profileManager.CurrentProfile.SetValueSilent(runningGameProfile);
+                                gameHasActiveProfile = true;
+
+                                // Notify widget that per-game profile is active.
+                                // The widget may not auto-enable (e.g., disabled preference stored locally),
+                                // so the helper must assert this to keep both sides in sync.
+                                profileManager.PerGameProfile.ForceSetValue(true);
+
+                                // Apply all settings explicitly. CurrentProfile_PropertyChanged is blocked
+                                // by isApplyingProfile, so we must apply here (same as PerGameProfile_PropertyChanged).
+                                ApplyPerformanceSettings(runningGameProfile, defaultToCustom: true);
+
+                                Logger.Info($"Applied per-game profile settings for {systemManager.RunningGame.Value.GameId.Name}: TDP={runningGameProfile.TDP}");
+                            }
+                            else
+                            {
+                                Logger.Info($"Game {systemManager.RunningGame.GameId} has per-game profile but not in use.");
+                            }
+                        }
+                        else
+                        {
+                            Logger.Info($"Game {systemManager.RunningGame.GameId} doesn't have per-game profile.");
+                        }
+
+                        // Only restore global if the current game doesn't have an active profile
+                        // AND we're currently on a per-game profile from a previous game.
+                        // Without the gameHasActiveProfile check, re-firing for the SAME game
+                        // (e.g., foreground change) would incorrectly restore global and cause
+                        // per-game AutoTDP settings to bleed into the global profile.
+                        if (!gameHasActiveProfile && !profileManager.CurrentProfile.IsGlobalProfile)
+                        {
+                            Logger.Info($"Previous game had per-game profile active, restoring global profile for {systemManager.RunningGame.GameId}");
+                            RestoreGlobalProfileSettings();
                         }
                     }
                     else
                     {
-                        Logger.Info($"Game {systemManager.RunningGame.GameId} doesn't have per-game profile.");
-                    }
-
-                    // Only restore global if the current game doesn't have an active profile
-                    // AND we're currently on a per-game profile from a previous game.
-                    // Without the gameHasActiveProfile check, re-firing for the SAME game
-                    // (e.g., foreground change) would incorrectly restore global and cause
-                    // per-game AutoTDP settings to bleed into the global profile.
-                    if (!gameHasActiveProfile && !profileManager.CurrentProfile.IsGlobalProfile)
-                    {
-                        Logger.Info($"Previous game had per-game profile active, restoring global profile for {systemManager.RunningGame.GameId}");
+                        Logger.Info($"Stopped playing game, use global profile instead.");
                         RestoreGlobalProfileSettings();
                     }
                 }
-                else
+                finally
                 {
-                    Logger.Info($"Stopped playing game, use global profile instead.");
-                    RestoreGlobalProfileSettings();
+                    profileSwitchTime = DateTime.UtcNow;
+                    isApplyingProfile = false;
                 }
-            }
-            finally
-            {
-                profileSwitchTime = DateTime.UtcNow;
-                isApplyingProfile = false;
             }
         }
 

@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
-using System.Text.RegularExpressions;
 using Shared.Enums;
 using Windows.Foundation.Collections;
 
@@ -46,25 +46,33 @@ namespace Shared.IPC
         {
             var msg = new PipeMessage();
 
+            if (valueSet.TryGetValue(nameof(RequestId), out var reqObj) && reqObj != null)
+            {
+                msg.RequestId = Convert.ToInt32(reqObj, CultureInfo.InvariantCulture);
+            }
+
             if (valueSet.TryGetValue(nameof(Command), out var cmdObj))
             {
-                msg.Command = (Command)(int)cmdObj;
+                msg.Command = (Command)Convert.ToInt32(cmdObj, CultureInfo.InvariantCulture);
             }
 
             if (valueSet.TryGetValue(nameof(Function), out var funcObj))
             {
-                msg.Function = (Function)(int)funcObj;
+                msg.Function = (Function)Convert.ToInt32(funcObj, CultureInfo.InvariantCulture);
             }
 
             if (valueSet.TryGetValue(nameof(Content), out var contentObj))
             {
-                msg.Content = contentObj?.ToString();
+                if (contentObj is IFormattable formattable && (contentObj is double || contentObj is float || contentObj is decimal))
+                    msg.Content = formattable.ToString(null, CultureInfo.InvariantCulture);
+                else
+                    msg.Content = contentObj?.ToString();
             }
 
             // Copy other properties
             foreach (var kvp in valueSet)
             {
-                if (kvp.Key != nameof(Command) && kvp.Key != nameof(Function) && kvp.Key != nameof(Content))
+                if (kvp.Key != nameof(RequestId) && kvp.Key != nameof(Command) && kvp.Key != nameof(Function) && kvp.Key != nameof(Content))
                 {
                     msg.Extra[kvp.Key] = kvp.Value;
                 }
@@ -91,7 +99,10 @@ namespace Shared.IPC
 
             foreach (var kvp in Extra)
             {
-                valueSet[kvp.Key] = kvp.Value;
+                if (kvp.Key != nameof(RequestId) && kvp.Key != nameof(Command) && kvp.Key != nameof(Function) && kvp.Key != nameof(Content))
+                {
+                    valueSet[kvp.Key] = kvp.Value;
+                }
             }
 
             return valueSet;
@@ -104,9 +115,9 @@ namespace Shared.IPC
         {
             var sb = new StringBuilder();
             sb.Append("{");
-            sb.Append($"\"RequestId\":{RequestId}");
-            sb.Append($",\"Command\":{(int)Command}");
-            sb.Append($",\"Function\":{(int)Function}");
+            sb.Append($"\"RequestId\":{RequestId.ToString(CultureInfo.InvariantCulture)}");
+            sb.Append($",\"Command\":{((int)Command).ToString(CultureInfo.InvariantCulture)}");
+            sb.Append($",\"Function\":{((int)Function).ToString(CultureInfo.InvariantCulture)}");
 
             if (Content != null)
             {
@@ -115,6 +126,8 @@ namespace Shared.IPC
 
             foreach (var kvp in Extra)
             {
+                if (kvp.Key == nameof(RequestId) || kvp.Key == nameof(Command) || kvp.Key == nameof(Function) || kvp.Key == nameof(Content))
+                    continue;
                 sb.Append($",\"{EscapeJson(kvp.Key)}\":");
                 sb.Append(ValueToJson(kvp.Value));
             }
@@ -124,139 +137,265 @@ namespace Shared.IPC
         }
 
         /// <summary>
-        /// Deserializes from JSON string
+        /// Deserializes from a top-level JSON object string using a single-pass scanner
+        /// so nested escaped JSON strings (e.g. BatchData) can never interfere with top-level fields.
         /// </summary>
         public static PipeMessage FromJson(string json)
         {
             var msg = new PipeMessage();
+            if (string.IsNullOrWhiteSpace(json))
+                return msg;
 
             try
             {
-                // Simple JSON parsing - extract key-value pairs
-                // Format: {"RequestId":123,"Command":1,"Function":5,"Content":"value",...}
-                json = json.Trim();
-                if (!json.StartsWith("{") || !json.EndsWith("}"))
+                int i = 0;
+                int len = json.Length;
+                SkipWhitespace(json, ref i);
+                if (i >= len || json[i] != '{')
                     return msg;
+                i++; // consume '{'
 
-                json = json.Substring(1, json.Length - 2); // Remove { }
+                while (i < len)
+                {
+                    SkipWhitespace(json, ref i);
+                    if (i >= len || json[i] == '}')
+                        break;
 
-                // Parse RequestId
-                var reqIdMatch = Regex.Match(json, @"""RequestId""\s*:\s*(\d+)");
-                if (reqIdMatch.Success)
-                {
-                    msg.RequestId = int.Parse(reqIdMatch.Groups[1].Value);
-                }
-
-                // Parse Command
-                var cmdMatch = Regex.Match(json, @"""Command""\s*:\s*(\d+)");
-                if (cmdMatch.Success)
-                {
-                    msg.Command = (Command)int.Parse(cmdMatch.Groups[1].Value);
-                }
-
-                // Parse Function
-                var funcMatch = Regex.Match(json, @"""Function""\s*:\s*(\d+)");
-                if (funcMatch.Success)
-                {
-                    msg.Function = (Function)int.Parse(funcMatch.Groups[1].Value);
-                }
-
-                // Parse Content - can be string, number, or boolean
-                var contentMatch = Regex.Match(json, @"""Content""\s*:\s*""([^""\\]*(\\.[^""\\]*)*)""");
-                if (contentMatch.Success)
-                {
-                    msg.Content = UnescapeJson(contentMatch.Groups[1].Value);
-                }
-                else
-                {
-                    // Try boolean content (true/false)
-                    contentMatch = Regex.Match(json, @"""Content""\s*:\s*(true|false)", RegexOptions.IgnoreCase);
-                    if (contentMatch.Success)
+                    if (json[i] == ',')
                     {
-                        // Store as "True" or "False" for .NET bool.Parse compatibility
-                        msg.Content = contentMatch.Groups[1].Value.ToLower() == "true" ? "True" : "False";
-                    }
-                    else
-                    {
-                        // Try numeric content
-                        contentMatch = Regex.Match(json, @"""Content""\s*:\s*(-?\d+\.?\d*)");
-                        if (contentMatch.Success)
-                        {
-                            msg.Content = contentMatch.Groups[1].Value;
-                        }
-                    }
-                }
-
-                // Parse other key-value pairs (simplified - handles strings and numbers)
-                var otherMatches = Regex.Matches(json, @"""(\w+)""\s*:\s*(""[^""\\]*(\\.[^""\\]*)*""|-?\d+\.?\d*|true|false|null)");
-                foreach (Match match in otherMatches)
-                {
-                    var key = match.Groups[1].Value;
-                    var value = match.Groups[2].Value;
-
-                    if (key == "Command" || key == "Function" || key == "Content")
+                        i++;
                         continue;
+                    }
 
-                    if (value.StartsWith("\""))
+                    if (!TryReadJsonString(json, ref i, out string key))
+                        break;
+
+                    SkipWhitespace(json, ref i);
+                    if (i >= len || json[i] != ':')
+                        break;
+                    i++; // consume ':'
+
+                    SkipWhitespace(json, ref i);
+                    if (i >= len)
+                        break;
+
+                    bool isString = false;
+                    string rawValue = null;
+                    char c = json[i];
+
+                    if (c == '"')
                     {
-                        msg.Extra[key] = UnescapeJson(value.Substring(1, value.Length - 2));
+                        isString = true;
+                        if (!TryReadJsonString(json, ref i, out rawValue))
+                            break;
                     }
-                    else if (value == "true")
+                    else if (c == '{' || c == '[')
                     {
-                        msg.Extra[key] = true;
-                    }
-                    else if (value == "false")
-                    {
-                        msg.Extra[key] = false;
-                    }
-                    else if (value == "null")
-                    {
-                        msg.Extra[key] = null;
-                    }
-                    else if (value.Contains("."))
-                    {
-                        if (double.TryParse(value, out var d))
-                            msg.Extra[key] = d;
+                        if (!TryReadComposite(json, ref i, out rawValue))
+                            break;
                     }
                     else
                     {
-                        // Try long first for large values like UpdatedTime (DateTime.Ticks)
-                        if (long.TryParse(value, out var l))
-                            msg.Extra[key] = l;
-                        else if (int.TryParse(value, out var i))
-                            msg.Extra[key] = i;
+                        int start = i;
+                        while (i < len && json[i] != ',' && json[i] != '}' && !char.IsWhiteSpace(json[i]))
+                        {
+                            i++;
+                        }
+                        rawValue = json.Substring(start, i - start);
                     }
+
+                    AssignField(msg, key, rawValue, isString);
                 }
             }
             catch
             {
-                // Return empty message on parse error
+                // Return partial/empty message on parse error
             }
 
             return msg;
         }
 
+        private static void AssignField(PipeMessage msg, string key, string rawValue, bool isString)
+        {
+            if (key == nameof(RequestId))
+            {
+                if (!isString && int.TryParse(rawValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out int reqId))
+                    msg.RequestId = reqId;
+                return;
+            }
+
+            if (key == nameof(Command))
+            {
+                if (!isString && int.TryParse(rawValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out int cmd))
+                    msg.Command = (Command)cmd;
+                return;
+            }
+
+            if (key == nameof(Function))
+            {
+                if (!isString && int.TryParse(rawValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out int func))
+                    msg.Function = (Function)func;
+                return;
+            }
+
+            if (key == nameof(Content))
+            {
+                if (isString)
+                {
+                    msg.Content = rawValue;
+                }
+                else if (string.Equals(rawValue, "true", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Store as "True"/"False" for .NET bool.Parse compatibility
+                    msg.Content = "True";
+                }
+                else if (string.Equals(rawValue, "false", StringComparison.OrdinalIgnoreCase))
+                {
+                    msg.Content = "False";
+                }
+                else if (string.Equals(rawValue, "null", StringComparison.Ordinal))
+                {
+                    msg.Content = null;
+                }
+                else
+                {
+                    msg.Content = rawValue;
+                }
+                return;
+            }
+
+            if (isString)
+            {
+                msg.Extra[key] = rawValue;
+            }
+            else if (rawValue == "true")
+            {
+                msg.Extra[key] = true;
+            }
+            else if (rawValue == "false")
+            {
+                msg.Extra[key] = false;
+            }
+            else if (rawValue == "null")
+            {
+                msg.Extra[key] = null;
+            }
+            else if (rawValue.IndexOf('.') >= 0 || rawValue.IndexOf('e') >= 0 || rawValue.IndexOf('E') >= 0)
+            {
+                if (double.TryParse(rawValue, NumberStyles.Float, CultureInfo.InvariantCulture, out double d))
+                    msg.Extra[key] = d;
+            }
+            else if (long.TryParse(rawValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out long l))
+            {
+                msg.Extra[key] = l;
+            }
+            else
+            {
+                msg.Extra[key] = rawValue;
+            }
+        }
+
+        private static void SkipWhitespace(string s, ref int i)
+        {
+            while (i < s.Length && char.IsWhiteSpace(s[i]))
+                i++;
+        }
+
+        private static bool TryReadJsonString(string s, ref int i, out string value)
+        {
+            value = null;
+            if (i >= s.Length || s[i] != '"')
+                return false;
+            i++; // consume opening '"'
+            int start = i;
+            bool hasEscape = false;
+            while (i < s.Length)
+            {
+                char c = s[i];
+                if (c == '\\')
+                {
+                    hasEscape = true;
+                    i += 2;
+                    continue;
+                }
+                if (c == '"')
+                {
+                    string raw = s.Substring(start, i - start);
+                    i++; // consume closing '"'
+                    value = hasEscape ? UnescapeJson(raw) : raw;
+                    return true;
+                }
+                i++;
+            }
+            return false;
+        }
+
+        private static bool TryReadComposite(string s, ref int i, out string raw)
+        {
+            raw = null;
+            int start = i;
+            int depth = 0;
+            bool inString = false;
+            while (i < s.Length)
+            {
+                char c = s[i];
+                if (inString)
+                {
+                    if (c == '\\') { i += 2; continue; }
+                    if (c == '"') inString = false;
+                }
+                else
+                {
+                    if (c == '"') inString = true;
+                    else if (c == '{' || c == '[') depth++;
+                    else if (c == '}' || c == ']')
+                    {
+                        depth--;
+                        if (depth == 0)
+                        {
+                            i++;
+                            raw = s.Substring(start, i - start);
+                            return true;
+                        }
+                    }
+                }
+                i++;
+            }
+            return false;
+        }
+
         private static string EscapeJson(string s)
         {
             if (s == null) return "";
-            return s.Replace("\\", "\\\\")
-                    .Replace("\"", "\\\"")
-                    .Replace("\n", "\\n")
-                    .Replace("\r", "\\r")
-                    .Replace("\t", "\\t");
+            var sb = new StringBuilder(s.Length + 8);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                switch (c)
+                {
+                    case '\\': sb.Append("\\\\"); break;
+                    case '"': sb.Append("\\\""); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    case '\b': sb.Append("\\b"); break;
+                    case '\f': sb.Append("\\f"); break;
+                    default:
+                        if (c < 0x20)
+                            sb.AppendFormat(CultureInfo.InvariantCulture, "\\u{0:x4}", (int)c);
+                        else
+                            sb.Append(c);
+                        break;
+                }
+            }
+            return sb.ToString();
         }
 
         private static string UnescapeJson(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
 
-            // Single-pass scan, not sequential whole-string Replace() calls. Replacing "\\\\"
-            // with "\" before replacing "\\t" etc. lets a freshly-collapsed backslash pair up
-            // with an unrelated adjacent letter from the ORIGINAL string and get misread as an
-            // escape sequence one step later - e.g. "C:\\temp" (escaped "C:\temp") would
-            // collapse "\\\\" -> "\\" first, leaving "C:\temp", and the very next step would
-            // then match that same backslash + "t" as "\\t" and corrupt it into a real tab.
-            var sb = new System.Text.StringBuilder(s.Length);
+            var sb = new StringBuilder(s.Length);
             for (int i = 0; i < s.Length; i++)
             {
                 char c = s[i];
@@ -267,9 +406,23 @@ namespace Shared.IPC
                     {
                         case '"': sb.Append('"'); i++; break;
                         case '\\': sb.Append('\\'); i++; break;
+                        case '/': sb.Append('/'); i++; break;
                         case 'n': sb.Append('\n'); i++; break;
                         case 'r': sb.Append('\r'); i++; break;
                         case 't': sb.Append('\t'); i++; break;
+                        case 'b': sb.Append('\b'); i++; break;
+                        case 'f': sb.Append('\f'); i++; break;
+                        case 'u':
+                            if (i + 5 < s.Length && int.TryParse(s.Substring(i + 2, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int code))
+                            {
+                                sb.Append((char)code);
+                                i += 5;
+                            }
+                            else
+                            {
+                                sb.Append(c);
+                            }
+                            break;
                         default: sb.Append(c); break;
                     }
                 }
@@ -286,8 +439,13 @@ namespace Shared.IPC
             if (value == null) return "null";
             if (value is string s) return $"\"{EscapeJson(s)}\"";
             if (value is bool b) return b ? "true" : "false";
-            if (value is int || value is long || value is double || value is float)
-                return value.ToString();
+            if (value is int i) return i.ToString(CultureInfo.InvariantCulture);
+            if (value is long l) return l.ToString(CultureInfo.InvariantCulture);
+            if (value is double d) return double.IsNaN(d) || double.IsInfinity(d) ? "0" : d.ToString("R", CultureInfo.InvariantCulture);
+            if (value is float f) return float.IsNaN(f) || float.IsInfinity(f) ? "0" : f.ToString("R", CultureInfo.InvariantCulture);
+            if (value is decimal m) return m.ToString(CultureInfo.InvariantCulture);
+            if (value is uint ui) return ui.ToString(CultureInfo.InvariantCulture);
+            if (value is ulong ul) return ul.ToString(CultureInfo.InvariantCulture);
             return $"\"{EscapeJson(value.ToString())}\"";
         }
 

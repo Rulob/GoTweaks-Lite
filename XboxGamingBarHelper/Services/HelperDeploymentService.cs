@@ -104,6 +104,7 @@ namespace XboxGamingBarHelper.Services
             var name = Path.GetFileName(relativePath);
             return name.Equals(".version", StringComparison.OrdinalIgnoreCase)
                 || name.EndsWith(".old", StringComparison.OrdinalIgnoreCase)
+                || name.IndexOf(".old.", StringComparison.OrdinalIgnoreCase) >= 0
                 || name.EndsWith(".log", StringComparison.OrdinalIgnoreCase);
         }
 
@@ -332,7 +333,7 @@ namespace XboxGamingBarHelper.Services
                 }
 
                 Logger.Info($"Deployment complete: {successCount} files copied, {failCount} failures");
-                return successCount > 0 && File.Exists(DeployedExePath);
+                return deployOk;
             }
             catch (Exception ex)
             {

@@ -28,12 +28,6 @@ namespace Shared.Data
 
         public static bool operator ==(TrackedGame g1, TrackedGame g2)
         {
-            if (ReferenceEquals(g1, g2))
-                return true;
-
-            if (ReferenceEquals(g1, null) || ReferenceEquals(g2, null))
-                return false;
-
             return g1.DisplayName == g2.DisplayName && g1.TitleId == g2.TitleId;
         }
 
@@ -53,7 +47,7 @@ namespace Shared.Data
 
         public override int GetHashCode()
         {
-            return DisplayName.GetHashCode();
+            return DisplayName?.GetHashCode() ?? 0;
         }
 
         // Export to xml string.

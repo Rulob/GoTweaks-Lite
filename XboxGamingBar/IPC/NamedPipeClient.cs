@@ -165,8 +165,11 @@ namespace XboxGamingBar.IPC
 
                 if (error == ERROR_PIPE_BUSY)
                 {
-                    // Pipe is busy, wait for it
-                    if (!WaitNamedPipeW(PipeName, (uint)Math.Min(1000, (deadline - DateTime.Now).TotalMilliseconds)))
+                    // Pipe is busy, wait for it (clamp to >= 1ms so a passed deadline never wraps to uint.MaxValue)
+                    double remainingMs = (deadline - DateTime.Now).TotalMilliseconds;
+                    if (remainingMs <= 0) break;
+                    uint waitMs = (uint)Math.Max(1.0, Math.Min(1000.0, remainingMs));
+                    if (!WaitNamedPipeW(PipeName, waitMs))
                     {
                         // Timeout waiting for pipe
                         continue;
@@ -246,8 +249,8 @@ namespace XboxGamingBar.IPC
             // Assign a unique request ID
             int requestId = Interlocked.Increment(ref _nextRequestId);
 
-            // Create a TaskCompletionSource to wait for the response
-            var tcs = new TaskCompletionSource<ValueSet>();
+            // Create a TaskCompletionSource to wait for the response (async continuations avoid stalling the reader thread)
+            var tcs = new TaskCompletionSource<ValueSet>(TaskCreationOptions.RunContinuationsAsynchronously);
             _pendingRequests[requestId] = tcs;
 
             try

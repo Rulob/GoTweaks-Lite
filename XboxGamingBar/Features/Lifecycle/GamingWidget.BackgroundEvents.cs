@@ -82,11 +82,13 @@ namespace XboxGamingBar
 
                 // Set flag to prevent auto-save during sync (same pattern as OnNavigatedTo)
                 bool syncSucceeded = false;
+                bool syncTimedOut = false;
+                Task syncTask = null;
                 isApplyingHelperUpdate = true;
                 try
                 {
                     // Use timeout to detect stale connections after sleep/hibernate
-                    var syncTask = properties.Sync();
+                    syncTask = properties.Sync();
                     if (await Task.WhenAny(syncTask, Task.Delay(3000)) == syncTask)
                     {
                         await syncTask; // Ensure completion and propagate any exceptions
@@ -95,6 +97,7 @@ namespace XboxGamingBar
                     }
                     else
                     {
+                        syncTimedOut = true;
                         Logger.Warn("Property sync timed out - connection may be stale after sleep/hibernate.");
                     }
                 }
@@ -104,12 +107,21 @@ namespace XboxGamingBar
                 }
                 finally
                 {
-                    isApplyingHelperUpdate = false;
+                    if (!syncTimedOut)
+                    {
+                        isApplyingHelperUpdate = false;
+                    }
+                    else if (syncTask != null)
+                    {
+                        _ = syncTask.ContinueWith(_ => { isApplyingHelperUpdate = false; }, TaskScheduler.Default);
+                    }
                 }
 
                 // Handle sync failure - trigger reconnection
                 if (!syncSucceeded)
                 {
+                    appIsInBackground = false;
+                    UpdateGameBarForegroundSignal("LeavingBackground");
                     Logger.Info("Sync failed, triggering helper reconnection...");
                     // Force relaunch helper - ignore heartbeat since we know connection is broken
                     // Helper has mutex protection so it will restart cleanly

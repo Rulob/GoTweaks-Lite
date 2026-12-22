@@ -218,6 +218,16 @@ namespace XboxGamingBarHelper.Profile
             get { return value.IsGlobalProfile; }
         }
 
+        public bool IsEgpuGlobalProfile
+        {
+            get { return value.IsEgpuGlobalProfile; }
+        }
+
+        public bool IsAnyGlobalProfile
+        {
+            get { return value.IsAnyGlobalProfile; }
+        }
+
         // Legion controller remapping properties
         public string LegionButtonY1
         {

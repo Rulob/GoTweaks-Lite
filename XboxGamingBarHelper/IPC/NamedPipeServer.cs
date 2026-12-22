@@ -8,16 +8,23 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using NLog;
+using Shared.Constants;
 
 namespace XboxGamingBarHelper.IPC
 {
     /// <summary>
     /// Named Pipe server for IPC with the widget.
-    /// Uses proper ACLs to allow UWP apps to connect (even when helper is elevated).
+    /// Uses proper ACLs to allow the GoTweaks UWP app package to connect (even when helper is elevated).
     /// </summary>
     public class NamedPipeServer : IDisposable
     {
         private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
+
+        [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+        private static extern int DeriveAppContainerSidFromAppContainerName(string pszAppContainerName, out IntPtr ppsidAppContainerSid);
+
+        [DllImport("advapi32.dll")]
+        private static extern IntPtr FreeSid(IntPtr pSid);
 
         /// <summary>
         /// Pipe name - simple name without LOCAL\ prefix
@@ -34,10 +41,11 @@ namespace XboxGamingBarHelper.IPC
         private StreamReader _reader;
         private StreamWriter _writer;
         private readonly object _writeLock = new object();
+        private readonly object _stateLock = new object();
         private CancellationTokenSource _cancellationTokenSource;
         private Task _listenerTask;
-        private bool _isDisposed;
-        private bool _isConnected;
+        private volatile bool _isDisposed;
+        private volatile bool _isConnected;
 
         /// <summary>
         /// Event raised when a message is received from the widget
@@ -57,7 +65,14 @@ namespace XboxGamingBarHelper.IPC
         /// <summary>
         /// Whether a client is currently connected
         /// </summary>
-        public bool IsConnected => _isConnected && _pipeServer?.IsConnected == true;
+        public bool IsConnected
+        {
+            get
+            {
+                var pipe = _pipeServer;
+                return _isConnected && pipe != null && pipe.IsConnected;
+            }
+        }
 
         /// <summary>
         /// Starts the pipe server and begins listening for connections
@@ -86,7 +101,10 @@ namespace XboxGamingBarHelper.IPC
             try
             {
                 // Force disconnect to unblock WaitForConnection
-                _pipeServer?.Dispose();
+                lock (_stateLock)
+                {
+                    _pipeServer?.Dispose();
+                }
             }
             catch { }
 
@@ -111,19 +129,25 @@ namespace XboxGamingBarHelper.IPC
                 return false;
             }
 
+            NamedPipeServerStream activePipe;
             try
             {
                 lock (_writeLock)
                 {
-                    _writer?.WriteLine(message);
-                    _writer?.Flush();
+                    if (!_isConnected || _writer == null)
+                    {
+                        return false;
+                    }
+                    activePipe = _pipeServer;
+                    _writer.WriteLine(message);
+                    _writer.Flush();
                 }
                 return true;
             }
             catch (Exception ex)
             {
                 Logger.Error($"Error sending message: {ex.Message}");
-                HandleDisconnection();
+                HandleDisconnection(_pipeServer);
                 return false;
             }
         }
@@ -135,26 +159,37 @@ namespace XboxGamingBarHelper.IPC
         {
             while (!cancellationToken.IsCancellationRequested)
             {
+                NamedPipeServerStream currentPipe = null;
                 try
                 {
-                    // Create pipe with security that allows UWP apps
-                    CreatePipeWithSecurity();
+                    // Create pipe with security scoped to our UWP package
+                    currentPipe = CreatePipeWithSecurity();
+                    lock (_stateLock)
+                    {
+                        _pipeServer = currentPipe;
+                    }
 
                     Logger.Info("Waiting for widget connection...");
-                    _pipeServer.WaitForConnection();
+                    currentPipe.WaitForConnection();
 
                     if (cancellationToken.IsCancellationRequested)
                         break;
 
-                    _isConnected = true;
-                    _reader = new StreamReader(_pipeServer, Encoding.UTF8);
-                    _writer = new StreamWriter(_pipeServer, Encoding.UTF8) { AutoFlush = false };
+                    lock (_stateLock)
+                    {
+                        lock (_writeLock)
+                        {
+                            _reader = new StreamReader(currentPipe, Encoding.UTF8);
+                            _writer = new StreamWriter(currentPipe, Encoding.UTF8) { AutoFlush = false };
+                            _isConnected = true;
+                        }
+                    }
 
                     Logger.Info("Widget connected via named pipe");
                     Connected?.Invoke(this, EventArgs.Empty);
 
                     // Read messages until disconnection
-                    ReadMessages(cancellationToken);
+                    ReadMessages(currentPipe, cancellationToken);
                 }
                 catch (OperationCanceledException)
                 {
@@ -170,7 +205,9 @@ namespace XboxGamingBarHelper.IPC
                 }
                 finally
                 {
-                    HandleDisconnection();
+                    // Always dispose currentPipe even if WaitForConnection failed before _isConnected
+                    // became true; otherwise maxNumberOfServerInstances=1 spins on "All pipe instances are busy".
+                    HandleDisconnection(currentPipe);
                 }
 
                 // Brief delay before accepting new connection
@@ -181,14 +218,38 @@ namespace XboxGamingBarHelper.IPC
             }
         }
 
-        /// <summary>
-        /// Creates the named pipe server with security that allows UWP apps to connect
-        /// </summary>
-        private void CreatePipeWithSecurity()
+        private static SecurityIdentifier TryDerivePackageSid(string packageFamilyName)
         {
-            // Create security that allows:
-            // 1. Current user (full control)
-            // 2. ALL APPLICATION PACKAGES (S-1-15-2-1) - allows UWP apps to connect
+            if (string.IsNullOrWhiteSpace(packageFamilyName)) return null;
+            IntPtr pSid = IntPtr.Zero;
+            try
+            {
+                int hr = DeriveAppContainerSidFromAppContainerName(packageFamilyName, out pSid);
+                if (hr == 0 && pSid != IntPtr.Zero)
+                {
+                    return new SecurityIdentifier(pSid);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"DeriveAppContainerSidFromAppContainerName failed for '{packageFamilyName}': {ex.Message}");
+            }
+            finally
+            {
+                if (pSid != IntPtr.Zero)
+                {
+                    try { FreeSid(pSid); } catch { }
+                }
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Creates the named pipe server with security that allows only the current user and
+        /// the GoTweaks MSIX AppContainer package to connect.
+        /// </summary>
+        private NamedPipeServerStream CreatePipeWithSecurity()
+        {
             var pipeSecurity = new PipeSecurity();
 
             // Allow current user full control
@@ -197,31 +258,53 @@ namespace XboxGamingBarHelper.IPC
                 PipeAccessRights.FullControl,
                 AccessControlType.Allow));
 
-            // Allow ALL APPLICATION PACKAGES (this is the key for UWP access)
-            // SID S-1-15-2-1 = ALL_APPLICATION_PACKAGES
-            var allAppPackagesSid = new SecurityIdentifier("S-1-15-2-1");
-            pipeSecurity.AddAccessRule(new PipeAccessRule(
-                allAppPackagesSid,
-                PipeAccessRights.ReadWrite,
-                AccessControlType.Allow));
-
-            // Also allow ALL RESTRICTED APPLICATION PACKAGES for extra compatibility
-            // SID S-1-15-2-2 = ALL_RESTRICTED_APPLICATION_PACKAGES
-            try
+            // Allow GoTweaks's specific UWP AppContainer SID (instead of ALL APPLICATION PACKAGES).
+            bool addedPackageSid = false;
+            var packageSid = TryDerivePackageSid(PackageConstants.PackageFamilyName);
+            if (packageSid != null)
             {
-                var allRestrictedAppPackagesSid = new SecurityIdentifier("S-1-15-2-2");
                 pipeSecurity.AddAccessRule(new PipeAccessRule(
-                    allRestrictedAppPackagesSid,
+                    packageSid,
                     PipeAccessRights.ReadWrite,
                     AccessControlType.Allow));
+                addedPackageSid = true;
+            }
+
+            // If running packaged with a different dev PFN, allow that package SID too.
+            try
+            {
+                string runtimePfn = global::Windows.ApplicationModel.Package.Current?.Id?.FamilyName;
+                if (!string.IsNullOrEmpty(runtimePfn) &&
+                    !string.Equals(runtimePfn, PackageConstants.PackageFamilyName, StringComparison.OrdinalIgnoreCase))
+                {
+                    var runtimeSid = TryDerivePackageSid(runtimePfn);
+                    if (runtimeSid != null)
+                    {
+                        pipeSecurity.AddAccessRule(new PipeAccessRule(
+                            runtimeSid,
+                            PipeAccessRights.ReadWrite,
+                            AccessControlType.Allow));
+                        addedPackageSid = true;
+                    }
+                }
             }
             catch
             {
-                // S-1-15-2-2 may not exist on older Windows versions
+                // Expected when running outside MSIX (elevated scheduled task)
+            }
+
+            if (!addedPackageSid)
+            {
+                Logger.Warn("Falling back to ALL APPLICATION PACKAGES pipe ACL (could not derive GoTweaks package SID)");
+                var allAppPackagesSid = new SecurityIdentifier("S-1-15-2-1");
+                pipeSecurity.AddAccessRule(new PipeAccessRule(
+                    allAppPackagesSid,
+                    PipeAccessRights.ReadWrite,
+                    AccessControlType.Allow));
             }
 
             // .NET 10: the PipeSecurity overload lives in NamedPipeServerStreamAcl (same arguments).
-            _pipeServer = NamedPipeServerStreamAcl.Create(
+            return NamedPipeServerStreamAcl.Create(
                 PipeName,
                 PipeDirection.InOut,
                 1, // maxNumberOfServerInstances
@@ -235,13 +318,15 @@ namespace XboxGamingBarHelper.IPC
         /// <summary>
         /// Reads messages from the connected client
         /// </summary>
-        private void ReadMessages(CancellationToken cancellationToken)
+        private void ReadMessages(NamedPipeServerStream pipe, CancellationToken cancellationToken)
         {
             try
             {
-                while (!cancellationToken.IsCancellationRequested && _pipeServer.IsConnected)
+                while (!cancellationToken.IsCancellationRequested && pipe.IsConnected)
                 {
-                    var line = _reader.ReadLine();
+                    var reader = _reader;
+                    if (reader == null) break;
+                    var line = reader.ReadLine();
                     if (line == null)
                     {
                         // Client disconnected
@@ -260,27 +345,60 @@ namespace XboxGamingBarHelper.IPC
             {
                 // Normal disconnection
             }
+            catch (ObjectDisposedException)
+            {
+                // Pipe disposed during disconnect/shutdown
+            }
         }
 
         /// <summary>
-        /// Handles client disconnection
+        /// Handles client disconnection and always cleans up the pipe instance so no handle leaks.
         /// </summary>
-        private void HandleDisconnection()
+        private void HandleDisconnection(NamedPipeServerStream expectedPipe)
         {
-            if (!_isConnected) return;
+            bool wasConnected;
+            StreamReader readerToDispose = null;
+            StreamWriter writerToDispose = null;
+            NamedPipeServerStream pipeToDispose = null;
 
-            _isConnected = false;
-            Logger.Info("Widget disconnected");
+            lock (_stateLock)
+            {
+                // If a newer pipe instance was already opened by ListenLoop, don't tear it down.
+                if (expectedPipe != null && _pipeServer != null && !ReferenceEquals(_pipeServer, expectedPipe))
+                {
+                    pipeToDispose = expectedPipe;
+                    wasConnected = false;
+                }
+                else
+                {
+                    wasConnected = _isConnected;
+                    _isConnected = false;
 
-            try { _reader?.Dispose(); } catch { }
-            try { _writer?.Dispose(); } catch { }
-            try { _pipeServer?.Dispose(); } catch { }
+                    lock (_writeLock)
+                    {
+                        readerToDispose = _reader;
+                        writerToDispose = _writer;
+                        pipeToDispose = _pipeServer ?? expectedPipe;
+                        _reader = null;
+                        _writer = null;
+                        _pipeServer = null;
+                    }
+                }
+            }
 
-            _reader = null;
-            _writer = null;
-            _pipeServer = null;
+            if (wasConnected)
+            {
+                Logger.Info("Widget disconnected");
+            }
 
-            Disconnected?.Invoke(this, EventArgs.Empty);
+            try { readerToDispose?.Dispose(); } catch { }
+            try { writerToDispose?.Dispose(); } catch { }
+            try { pipeToDispose?.Dispose(); } catch { }
+
+            if (wasConnected)
+            {
+                Disconnected?.Invoke(this, EventArgs.Empty);
+            }
         }
 
         public void Dispose()

@@ -132,12 +132,15 @@ namespace XboxGamingBar
             gamingWidget?.GamingWidget_EnteredBackground(sender, e);
         }
 
+        private static readonly System.Threading.SemaphoreSlim _pipeConnectLock = new System.Threading.SemaphoreSlim(1, 1);
+
         /// <summary>
         /// Connects to the helper via Named Pipe.
         /// This works even when the helper is running elevated.
         /// </summary>
         public static async Task<bool> ConnectPipeAsync(int timeoutMs = 5000)
         {
+            await _pipeConnectLock.WaitAsync();
             try
             {
                 // Dispose existing client if any
@@ -150,17 +153,22 @@ namespace XboxGamingBar
                     PipeClient = null;
                 }
 
-                PipeClient = new NamedPipeClient();
-                PipeClient.MessageReceived += PipeClient_MessageReceived;
-                PipeClient.Connected += PipeClient_Connected;
-                PipeClient.Disconnected += PipeClient_Disconnected;
+                var client = new NamedPipeClient();
+                client.MessageReceived += PipeClient_MessageReceived;
+                client.Connected += PipeClient_Connected;
+                client.Disconnected += PipeClient_Disconnected;
+                PipeClient = client;
 
-                return await PipeClient.ConnectAsync(timeoutMs);
+                return await client.ConnectAsync(timeoutMs);
             }
             catch (Exception ex)
             {
                 Logger.Error($"Error connecting to pipe: {ex.Message}");
                 return false;
+            }
+            finally
+            {
+                _pipeConnectLock.Release();
             }
         }
 
@@ -169,13 +177,21 @@ namespace XboxGamingBar
         /// </summary>
         public static void DisconnectPipe()
         {
-            if (PipeClient != null)
+            _pipeConnectLock.Wait();
+            try
             {
-                PipeClient.MessageReceived -= PipeClient_MessageReceived;
-                PipeClient.Connected -= PipeClient_Connected;
-                PipeClient.Disconnected -= PipeClient_Disconnected;
-                PipeClient.Disconnect();
-                PipeClient = null;
+                if (PipeClient != null)
+                {
+                    PipeClient.MessageReceived -= PipeClient_MessageReceived;
+                    PipeClient.Connected -= PipeClient_Connected;
+                    PipeClient.Disconnected -= PipeClient_Disconnected;
+                    PipeClient.Dispose();
+                    PipeClient = null;
+                }
+            }
+            finally
+            {
+                _pipeConnectLock.Release();
             }
         }
 
@@ -540,6 +556,12 @@ namespace XboxGamingBar
                     e.Handled = true;
                     var message = new ValueSet { { "HideAppWindow", true } };
                     PipeClient.SendValueSet(message);
+                    // Hand active-widget ownership back to the visible Game Bar widget so
+                    // incoming pipe pushes aren't dropped while the desktop view is minimized.
+                    if (gamingWidget != null)
+                    {
+                        RegisterActiveGamingWidget(gamingWidget);
+                    }
                     Logger.Info("Desktop window close intercepted while widget active: requested minimize via helper");
                 }
                 else
@@ -594,8 +616,16 @@ namespace XboxGamingBar
             Logger.Info("App suspending");
             var deferral = e.SuspendingOperation.GetDeferral();
 
-            // Don't manually complete widget activity here - let the widget's disconnect handler manage it
-            // to avoid race conditions and double-disposal
+            try
+            {
+                gamingWidget?.OnWindowClosed();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"OnSuspending cleanup failed: {ex.Message}");
+            }
+
+            ReleaseWidgetKeepAliveSession("App suspending");
             gamingXboxGameBarWidget = null;
             gamingWidget = null;
 

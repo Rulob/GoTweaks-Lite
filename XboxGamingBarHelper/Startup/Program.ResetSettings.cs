@@ -121,6 +121,7 @@ namespace XboxGamingBarHelper
             var files = new List<string>
             {
                 Profile.ProfileManager.GetGlobalProfilePath(),
+                Profile.ProfileManager.GetEgpuGlobalProfilePath(),
                 LocalSettingsHelper.LegacySettingsFilePath,
             };
 

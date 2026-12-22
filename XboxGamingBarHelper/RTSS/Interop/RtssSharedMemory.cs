@@ -115,24 +115,34 @@ namespace XboxGamingBarHelper.RTSS.Interop
                 byte* entry = FindSlot(view, claim: true);
                 if (entry == null) throw new InvalidOperationException("No free RTSS OSD slot");
 
-                string processed = EmbedGraphs(view, entry, text ?? string.Empty);
-                byte[] bytes = ToAnsi(processed);
-
-                bool useEx = view.Version >= VersionTextEx;
+                bool useEx = view.Version >= VersionTextEx && view.OsdEntrySize >= (uint)(OsdTextExOffset + OsdTextExSize);
                 int offset = useEx ? OsdTextExOffset : OsdTextOffset;
                 int size = useEx ? OsdTextExSize : 256;
-                int length = Math.Min(bytes.Length, size - 1);
+                if (view.OsdEntrySize < (uint)(offset + size))
+                    throw new InvalidDataException($"RTSS OSD entry size ({view.OsdEntrySize}) too small");
 
                 if (useEx && view.Version >= VersionBusyLock)
                 {
                     // Bit 0 of dwBusy is set while the renderer reads the OSD; skip this refresh then.
                     int* busy = (int*)(view.Base + 36);
                     if ((Interlocked.Or(ref *busy, 1) & 1) != 0) return;
-                    try { WriteString(entry + offset, size, bytes, length); }
-                    finally { Volatile.Write(ref *busy, 0); }
+                    try
+                    {
+                        string processed = EmbedGraphs(view, entry, text ?? string.Empty);
+                        byte[] bytes = ToAnsi(processed);
+                        int length = Math.Min(bytes.Length, size - 1);
+                        WriteString(entry + offset, size, bytes, length);
+                    }
+                    finally
+                    {
+                        Interlocked.And(ref *busy, ~1);
+                    }
                 }
                 else
                 {
+                    string processed = EmbedGraphs(view, entry, text ?? string.Empty);
+                    byte[] bytes = ToAnsi(processed);
+                    int length = Math.Min(bytes.Length, size - 1);
                     WriteString(entry + offset, size, bytes, length);
                 }
 
@@ -149,12 +159,29 @@ namespace XboxGamingBarHelper.RTSS.Interop
             {
                 using (var view = SharedView.Open())
                 {
+                    bool useBusyLock = view.Version >= VersionBusyLock;
+                    int* busy = (int*)(view.Base + 36);
                     for (uint i = 1; i < view.OsdArrSize; i++)
                     {
                         byte* entry = view.OsdEntry(i);
                         if (OwnerIs(entry, owner))
                         {
-                            new Span<byte>(entry, (int)view.OsdEntrySize).Clear();
+                            if (useBusyLock)
+                            {
+                                // Spin briefly to acquire bit 0 so we don't zero the slot mid-render.
+                                bool locked = false;
+                                for (int attempt = 0; attempt < 20; attempt++)
+                                {
+                                    if ((Interlocked.Or(ref *busy, 1) & 1) == 0) { locked = true; break; }
+                                    Thread.Sleep(5);
+                                }
+                                try { new Span<byte>(entry, (int)view.OsdEntrySize).Clear(); }
+                                finally { if (locked) Interlocked.And(ref *busy, ~1); }
+                            }
+                            else
+                            {
+                                new Span<byte>(entry, (int)view.OsdEntrySize).Clear();
+                            }
                             IncrementFrame(view);
                         }
                     }
@@ -169,15 +196,28 @@ namespace XboxGamingBarHelper.RTSS.Interop
         /// <summary>Every app RTSS is hooked into whose API flags match <paramref name="flags"/>.</summary>
         public static AppEntry[] GetAppEntries(AppFlags flags)
         {
+            const uint MinAppEntryHeadSize = 284; // up through dwFrameTime
             var list = new List<AppEntry>();
             using (var view = SharedView.Open())
             {
+                if (view.AppEntrySize < MinAppEntryHeadSize)
+                    return list.ToArray();
+
+                uint requestedApi = (uint)flags & (uint)AppFlags.MASK;
+                uint requestedArch = (uint)flags & ~(uint)AppFlags.MASK;
+
                 for (uint i = 0; i < view.AppArrSize; i++)
                 {
                     byte* p = view.AppEntry(i);
                     var raw = (AppEntryHead*)p;
                     if (raw->dwProcessID == 0) continue;
-                    if (((uint)flags & raw->dwFlags) == 0) continue;
+
+                    uint rawApi = raw->dwFlags & (uint)AppFlags.MASK;
+                    bool apiMatches = requestedApi == (uint)AppFlags.MASK
+                        ? rawApi != 0
+                        : (requestedApi == 0 || rawApi == requestedApi);
+                    bool archMatches = requestedArch == 0 || (raw->dwFlags & requestedArch) != 0;
+                    if (!apiMatches || !archMatches) continue;
 
                     var entry = new AppEntry
                     {
@@ -232,7 +272,8 @@ namespace XboxGamingBarHelper.RTSS.Interop
         private string EmbedGraphs(SharedView view, byte* entry, string text)
         {
             if (text.IndexOf("<G=", StringComparison.Ordinal) < 0) return text;
-            if (view.Version < VersionEmbedded) return GraphTag.Replace(text, string.Empty);
+            if (view.Version < VersionEmbedded || view.OsdEntrySize < (uint)(OsdBufferOffset + OsdBufferSize))
+                return GraphTag.Replace(text, string.Empty);
 
             uint offset = 0;
             return GraphTag.Replace(text, match =>

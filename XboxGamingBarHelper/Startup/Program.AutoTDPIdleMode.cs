@@ -21,6 +21,11 @@ namespace XboxGamingBarHelper
         /// Runs as a profile application so the mode-change handler (and its post-switch
         /// cooldown) stays out of it; the mode is written to the Global profile here instead.
         /// </summary>
+        private static void ResetAutoTDPIdleTimer()
+        {
+            autoTDPNoGameSinceUtc = DateTime.MinValue;
+        }
+
         private static void OnAutoTDPGameRunningState(bool gameRunning)
         {
             if (legionManager == null || !(legionManager.LegionGoDetected?.Value ?? false)) return;
@@ -74,10 +79,7 @@ namespace XboxGamingBarHelper
                     // AutoTDP is then turned off while idle, the Global profile comes back in the
                     // idle mode rather than in AutoTDP's Custom mode.
                     profileManager.CurrentProfile.LegionPerformanceMode = newMode;
-                    if (profileManager.CurrentProfile.IsGlobalProfile)
-                    {
-                        profileManager.GlobalProfile.LegionPerformanceMode = newMode;
-                    }
+                    KeepGlobalProfileInSync();
                 }
                 finally
                 {

@@ -4,9 +4,9 @@
 
 # 🎮 GoTweaks Lite
 <p align="center">
-  <a href="https://github.com/Rayekkk/GoTweaks-Lite/releases/latest"><img src="https://img.shields.io/github/v/release/Rayekkk/GoTweaks-Lite?display_name=tag&label=Latest%20Release&color=7C3AED&logo=github&logoColor=white" alt="Latest Release"></a>
-  <a href="https://github.com/Rayekkk/GoTweaks-Lite/releases"><img src="https://img.shields.io/github/downloads/Rayekkk/GoTweaks-Lite/total?label=Downloads&color=22C55E" alt="Downloads"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Rayekkk/GoTweaks-Lite" alt="License: MIT"></a>
+  <a href="https://github.com/Rulob/GoTweaks-Lite/releases/latest"><img src="https://img.shields.io/github/v/release/Rulob/GoTweaks-Lite?display_name=tag&label=Latest%20Release&color=7C3AED&logo=github&logoColor=white" alt="Latest Release"></a>
+  <a href="https://github.com/Rulob/GoTweaks-Lite/releases"><img src="https://img.shields.io/github/downloads/Rulob/GoTweaks-Lite/total?label=Downloads&color=22C55E" alt="Downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Rulob/GoTweaks-Lite" alt="License: MIT"></a>
 </p>
 
 **A stripped-down, Lenovo Legion Go 2–focused fork of [GoTweaks](https://github.com/corando98/GoTweaks).**
@@ -149,6 +149,11 @@ upstream, and why.
   FPS has held for a few seconds (faster only with clear headroom). It remembers for a while the wattage that was too low instead of testing it
   over and over. It reads the game's frame times and the chip's real power draw, and no longer lowers
   the wattage when the target is out of reach and the GPU is the limit.
+- **eGPU Global Profile override.** When an external Thunderbolt / USB4 discrete GPU (NVIDIA, AMD
+  Radeon RX, or Intel Arc) is connected, GoTweaks Lite automatically switches to a dedicated
+  **eGPU Global Profile** (`egpu-global.xml`) and pauses all undocked and per-game profiles until
+  undocked. Changes made while docked save straight to the eGPU Global Profile, and the Profiles tab
+  shows the detected GPU, its saved settings, and a toggle to enable or disable the override.
 - **Single-file GUI installer** — `GoTweaks-Setup.exe` bundles the package + certificate and runs
   the whole install behind a small progress window (see [Installation](#-installation)).
 
@@ -326,7 +331,8 @@ Automatically apply your preferred settings when each game launches.
 
 - Automatic profile switching on game detection, done by the background helper (it works with
   Game Bar closed)
-- Every profile (Global and each game) saves all performance settings:
+- **eGPU Global Profile** — automatically overrides undocked Global and per-game profiles whenever an external discrete GPU is connected (toggleable on the Profiles tab)
+- Every profile (Global, eGPU Global, and each game) saves all performance settings:
   - TDP Mode, TDP (SPL / SPPT / FPPT) and CPU settings
   - AutoTDP (on/off, target FPS, min/max TDP)
   - FPS limit, OS power mode and the overlay on/off
@@ -355,8 +361,7 @@ Deep support for the Legion Go 2 with automatic device detection.
 
 **Other**
 - Touchpad toggle
-- Battery charge limit
-- Show GoTweaks first in Game Bar (takes Legion Space's slot left of Home)
+- Automatically claims Game Bar's device-maker slot (left of Home, restored on uninstall)
 
 ### 🔋 Power & Sleep
 
@@ -373,7 +378,7 @@ The same switch Legion Space has, for the Legion Go 2 controllers: flip them bet
 **X-Input** (the standard Xbox-style pad) and **D-Input** (a generic gamepad that a few games
 and emulators prefer).
 
-- **Legion tab → D-Input mode** switch, and an **Input Mode** tile for Quick Settings
+- **Legion tab → D-Input mode** switch
 - The card always shows the mode the controllers are _really_ in (read from their USB product
   ID), so a switch that doesn't take snaps back by itself
 - With the controllers detached (Dual D-Input) or the right controller's FPS switch on, the
@@ -382,14 +387,13 @@ and emulators prefer).
   interface may stop reacting to the pads — use the touchscreen to switch back.
 
 ### 🖼️ Lossless Scaling
- Lossless Scaling is installed, the **Lossless** Quick Settings tile turns scaling on and off
-(bind a controller combo to it for a hands-free toggle). Configure Lossless Scaling itself in its app.
+If Lossless Scaling is installed, bind a controller hotkey on the Legion tab to toggle scaling on and off (launching Lossless Scaling first if needed). Configure Lossless Scaling itself in its app.
 
 ### 📊 Performance Overlay (OSD)
 
 A real-time on-screen display powered by RivaTuner Statistics Server.
 
-- **Detail levels** — Off, Minimal, Standard, Detailed
+- **Toggle** — On / Off (saved per profile, toggled from Quick Settings or controller hotkey)
 - **Metrics** — FPS (rendered + displayed via PresentMon) with a `[FG]` badge, frametime graph and
   frame-budget readout, CPU/GPU usage & temperatures, power draw, memory & VRAM, battery, fan speed,
   and the TDP limit (or the performance mode) with the SoC's live power draw in brackets
@@ -470,9 +474,10 @@ a self-contained .NET 10 app (it carries its own runtime, so nothing extra needs
 | Library | Purpose |
 | --- | --- |
 | **LibreHardwareMonitor** | Hardware sensors and monitoring |
-| **RyzenAdj** | AMD TDP control (non-Legion fallback path) |
+| **Lenovo WMI** | Legion Go 2 TDP modes, Custom SPL / SPPT / FPPT limits, and fan status |
+| **Windows Energy Meter (PDH)** | Whole-package AMD RAPL SoC power readout without kernel drivers |
 | **RTSS shared memory** | Overlay text, embedded frametime graph and per-game FPS, read and written directly (following the RTSS SDK) |
-| **ADLX** | AMD Display Library for Radeon features |
+| **ADLX** | AMD Display Library fallback for GPU metrics |
 | **PresentMon** | Rendered / displayed FPS and frame-generation metrics |
 
 ---

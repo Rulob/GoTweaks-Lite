@@ -129,7 +129,7 @@ namespace XboxGamingBar.Data
                 // Always skip widget-owned properties during initial startup, even on retry
                 // The issue was that retries would include these properties, causing the helper's
                 // default values (e.g., #FFFFFF for lighting) to overwrite profile values
-                bool skipWidgetOwnedInitial = SkipWidgetOwnedSyncOnce;
+                bool skipWidgetOwnedInitial = SkipWidgetOwnedSyncOnce && WidgetOwnedPropertiesInitial.Count > 0;
                 if (skipWidgetOwnedInitial)
                 {
                     Logger.Info("Skipping widget-owned properties in batch sync (initial startup - widget loaded from settings/profiles)");

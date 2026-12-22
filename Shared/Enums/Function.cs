@@ -675,5 +675,13 @@
         // controller defaults, then restarts with its settings files deleted. Replies
         // with the backup folder path, or "Error: ..." (then nothing was reset). Widget -> helper.
         ResetAllSettings,               // string
+
+        // eGPU Global Profile override (Thunderbolt/USB4 external discrete GPU):
+        // When an eGPU is connected and EgpuProfileEnabled is true, the helper activates a
+        // dedicated eGPU Global Profile (egpu-global.xml) that overrides both undocked Global
+        // and all per-game profiles until undocked.
+        EgpuConnected,                  // bool - read-only, helper -> widget
+        EgpuProfileEnabled,             // bool - default true, persisted helper-side, both directions
+        EgpuName,                       // string - detected eGPU display name, helper -> widget
     }
 }

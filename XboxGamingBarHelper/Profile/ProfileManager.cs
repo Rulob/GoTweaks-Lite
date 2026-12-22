@@ -55,6 +55,7 @@ namespace XboxGamingBarHelper.Profile
         }
 
         public GameProfile GlobalProfile;
+        public GameProfile EgpuGlobalProfile;
 
         private readonly Dictionary<GameId, GameProfile> gameProfiles;
         public IReadOnlyDictionary<GameId, GameProfile> GameProfiles
@@ -80,6 +81,26 @@ namespace XboxGamingBarHelper.Profile
             get { return deleteGameProfile; }
         }
 
+        private readonly EgpuConnectedProperty egpuConnected;
+        public EgpuConnectedProperty EgpuConnected => egpuConnected;
+
+        private readonly EgpuProfileEnabledProperty egpuProfileEnabled;
+        public EgpuProfileEnabledProperty EgpuProfileEnabled => egpuProfileEnabled;
+
+        private readonly EgpuNameProperty egpuName;
+        public EgpuNameProperty EgpuName => egpuName;
+
+        /// <summary>
+        /// True when an eGPU is connected AND the user has eGPU Global Profile override enabled.
+        /// While true, the eGPU Global Profile overrides both undocked Global and all per-game profiles.
+        /// </summary>
+        public bool IsEgpuOverrideActive => egpuConnected.Value && egpuProfileEnabled.Value;
+
+        private int egpuPollTick;
+        private int egpuDisconnectMisses;
+        private const int EgpuPollEveryTicks = 2; // ~2 s on the 1 Hz main loop
+        private const int EgpuDisconnectDebounceMisses = 2; // ~4 s before reverting to undocked profiles
+
         public ProfileManager() : base()
         {
             gameProfiles = new Dictionary<GameId, GameProfile>();
@@ -95,9 +116,43 @@ namespace XboxGamingBarHelper.Profile
             }
             else
             {
-                GlobalProfile = XmlHelper.FromXMLFile<GameProfile>(globalProfilePath);
-                GlobalProfile.Path = globalProfilePath;
-                GlobalProfile.Cache = gameProfiles;
+                var loadedGlobal = XmlHelper.FromXMLFile<GameProfile>(globalProfilePath);
+                if (loadedGlobal.IsValid())
+                {
+                    GlobalProfile = loadedGlobal;
+                    GlobalProfile.Path = globalProfilePath;
+                    GlobalProfile.Cache = gameProfiles;
+                }
+                else
+                {
+                    Logger.Warn($"Global profile at '{globalProfilePath}' was invalid/unreadable; recreating defaults.");
+                    GlobalProfile = new GameProfile(GameProfile.GLOBAL_PROFILE_NAME, GameProfile.GLOBAL_PROFILE_NAME, true, 25, true, 80, 100, 5, globalProfilePath, gameProfiles);
+                    GlobalProfile.Save();
+                }
+            }
+
+            Logger.Info("Initialize eGPU global profile.");
+            var egpuProfilePath = GetEgpuGlobalProfilePath();
+            if (!File.Exists(egpuProfilePath))
+            {
+                EgpuGlobalProfile = CreateDefaultEgpuProfile(egpuProfilePath);
+                EgpuGlobalProfile.Save();
+            }
+            else
+            {
+                var loadedEgpu = XmlHelper.FromXMLFile<GameProfile>(egpuProfilePath);
+                if (loadedEgpu.IsValid())
+                {
+                    EgpuGlobalProfile = loadedEgpu;
+                    EgpuGlobalProfile.Path = egpuProfilePath;
+                    EgpuGlobalProfile.Cache = gameProfiles;
+                }
+                else
+                {
+                    Logger.Warn($"eGPU global profile at '{egpuProfilePath}' was invalid/unreadable; recreating defaults.");
+                    EgpuGlobalProfile = CreateDefaultEgpuProfile(egpuProfilePath);
+                    EgpuGlobalProfile.Save();
+                }
             }
 
             Logger.Info("Create game profiles folder.");
@@ -116,13 +171,21 @@ namespace XboxGamingBarHelper.Profile
                 try
                 {
                     var gameProfile = XmlHelper.FromXMLFile<GameProfile>(filePath);
+                    if (!gameProfile.IsValid())
+                    {
+                        Logger.Warn($"Skipping invalid/unreadable game profile XML '{filePath}'.");
+                        continue;
+                    }
                     gameProfile.Path = filePath;
                     gameProfile.Cache = gameProfiles;
-                    gameProfiles.Add(gameProfile.GameId, gameProfile);
+                    lock (GameProfile.ProfileLock)
+                    {
+                        gameProfiles[gameProfile.GameId] = gameProfile;
+                    }
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"Error reading or deserializing XML file '{filePath}': {ex.Message}.");
+                    Logger.Error(ex, $"Error reading or deserializing XML file '{filePath}': {ex.Message}");
                 }
             }
 
@@ -130,6 +193,132 @@ namespace XboxGamingBarHelper.Profile
             perGameProfile = new PerGameProfileProperty(null, this);
             currentProfile = new GameProfileProperty(GlobalProfile, this);
             deleteGameProfile = new DeleteGameProfileProperty(this);
+            egpuConnected = new EgpuConnectedProperty(this);
+            egpuProfileEnabled = new EgpuProfileEnabledProperty(this);
+            egpuName = new EgpuNameProperty(this);
+        }
+
+        private GameProfile CreateDefaultEgpuProfile(string path)
+        {
+            // Seed from undocked Global defaults so first dock feels familiar, with AutoTDP off
+            // (AutoTDP targets the handheld APU's wattage, which rarely makes sense when an eGPU
+            // handles rendering). Populate before attaching Path/Cache to issue a single Save().
+            var p = new GameProfile(
+                GameProfile.EGPU_GLOBAL_PROFILE_NAME,
+                GameProfile.EGPU_GLOBAL_PROFILE_NAME,
+                true,
+                GlobalProfile.TDP,
+                GlobalProfile.CPUBoost,
+                GlobalProfile.CPUEPP,
+                GlobalProfile.MaxCPUState,
+                GlobalProfile.MinCPUState,
+                null,
+                null);
+            p.LegionPerformanceMode = GlobalProfile.LegionPerformanceMode ?? 3; // Performance default when docked
+            p.TDPFast = GlobalProfile.TDPFast;
+            p.TDPPeak = GlobalProfile.TDPPeak;
+            p.AutoTDPEnabled = false;
+            p.AutoTDPTargetFPS = GlobalProfile.AutoTDPTargetFPS;
+            p.AutoTDPMinTDP = GlobalProfile.AutoTDPMinTDP;
+            p.AutoTDPMaxTDP = GlobalProfile.AutoTDPMaxTDP;
+            p.AutoTDPPauseWhenUnfocused = GlobalProfile.AutoTDPPauseWhenUnfocused;
+            p.FPSLimit = GlobalProfile.FPSLimit;
+            p.OSPowerMode = GlobalProfile.OSPowerMode;
+            p.OverlayLevel = GlobalProfile.OverlayLevel;
+            p.Path = path;
+            p.Cache = gameProfiles;
+            return p;
+        }
+
+        public static string GetEgpuGlobalProfilePath()
+        {
+            return Path.Combine(GetLocalFolderPath(), $"{GameProfile.EGPU_GLOBAL_PROFILE_NAME}{XML_EXTENSION}");
+        }
+
+        /// <summary>
+        /// Runs one immediate eGPU detection probe (called at startup before profile restore).
+        /// </summary>
+        public void ProbeEgpuNow()
+        {
+            var (connected, name) = Systems.EgpuDetector.Probe();
+            egpuDisconnectMisses = 0;
+            if (connected)
+            {
+                Logger.Info($"eGPU detected on startup: '{name}'");
+            }
+            egpuName.SetValueSilent(connected ? name : string.Empty);
+            egpuConnected.SetValueSilent(connected);
+        }
+
+        public override void Update()
+        {
+            base.Update();
+
+            if (++egpuPollTick % EgpuPollEveryTicks != 0)
+                return;
+
+            var (connected, name) = Systems.EgpuDetector.Probe();
+            if (connected)
+            {
+                egpuDisconnectMisses = 0;
+                if (!string.Equals(egpuName.Value, name, StringComparison.Ordinal))
+                {
+                    egpuName.SetValue(name);
+                }
+                if (!egpuConnected.Value)
+                {
+                    Logger.Info($"eGPU connected: '{name}'");
+                    egpuConnected.SetValue(true);
+                }
+            }
+            else if (egpuConnected.Value)
+            {
+                if (++egpuDisconnectMisses >= EgpuDisconnectDebounceMisses)
+                {
+                    egpuDisconnectMisses = 0;
+                    Logger.Info("eGPU disconnected");
+                    egpuName.SetValue(string.Empty);
+                    egpuConnected.SetValue(false);
+                }
+            }
+        }
+
+        public void RefreshEgpuGlobalProfile()
+        {
+            try
+            {
+                var egpuProfilePath = GetEgpuGlobalProfilePath();
+                GameProfile.FlushAllPendingWrites();
+                if (File.Exists(egpuProfilePath))
+                {
+                    var fromDisk = XmlHelper.FromXMLFile<GameProfile>(egpuProfilePath);
+                    if (fromDisk.IsValid())
+                    {
+                        fromDisk.Path = egpuProfilePath;
+                        fromDisk.Cache = gameProfiles;
+                        lock (GameProfile.ProfileLock)
+                        {
+                            gameProfiles[fromDisk.GameId] = fromDisk;
+                        }
+                        EgpuGlobalProfile = fromDisk;
+                        Logger.Info($"Refreshed EgpuGlobalProfile from disk: mode={EgpuGlobalProfile.LegionPerformanceMode}, TDP={EgpuGlobalProfile.TDP}, AutoTDP={EgpuGlobalProfile.AutoTDPEnabled}");
+                        return;
+                    }
+                    Logger.Warn($"RefreshEgpuGlobalProfile: disk copy at '{egpuProfilePath}' was unreadable/invalid, falling back to cache");
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"RefreshEgpuGlobalProfile: disk re-read failed, falling back to cache: {ex.Message}");
+            }
+
+            lock (GameProfile.ProfileLock)
+            {
+                if (gameProfiles.TryGetValue(EgpuGlobalProfile.GameId, out GameProfile cached) && cached.IsValid())
+                {
+                    EgpuGlobalProfile = cached;
+                }
+            }
         }
 
         public static string GetGameProfilesFolder()
@@ -169,12 +358,19 @@ namespace XboxGamingBarHelper.Profile
                 if (File.Exists(globalProfilePath))
                 {
                     var fromDisk = Shared.Utilities.XmlHelper.FromXMLFile<Shared.Data.GameProfile>(globalProfilePath);
-                    fromDisk.Path = globalProfilePath;
-                    fromDisk.Cache = gameProfiles;
-                    gameProfiles[fromDisk.GameId] = fromDisk;
-                    GlobalProfile = fromDisk;
-                    Logger.Info($"Refreshed GlobalProfile from disk: TDP={GlobalProfile.TDP}, CPUBoost={GlobalProfile.CPUBoost}, EPP={GlobalProfile.CPUEPP}, LightMode={GlobalProfile.LegionLightMode}, LightSpeed={GlobalProfile.LegionLightSpeed}");
-                    return;
+                    if (fromDisk.IsValid())
+                    {
+                        fromDisk.Path = globalProfilePath;
+                        fromDisk.Cache = gameProfiles;
+                        lock (GameProfile.ProfileLock)
+                        {
+                            gameProfiles[fromDisk.GameId] = fromDisk;
+                        }
+                        GlobalProfile = fromDisk;
+                        Logger.Info($"Refreshed GlobalProfile from disk: TDP={GlobalProfile.TDP}, CPUBoost={GlobalProfile.CPUBoost}, EPP={GlobalProfile.CPUEPP}, LightMode={GlobalProfile.LegionLightMode}, LightSpeed={GlobalProfile.LegionLightSpeed}");
+                        return;
+                    }
+                    Logger.Warn($"RefreshGlobalProfile: disk copy at '{globalProfilePath}' was unreadable/invalid, falling back to cache");
                 }
             }
             catch (Exception ex)
@@ -183,44 +379,50 @@ namespace XboxGamingBarHelper.Profile
             }
 
             // Fallback: use in-memory cache (matches prior behavior on read failure).
-            if (gameProfiles.TryGetValue(GlobalProfile.GameId, out GameProfile cached))
+            lock (GameProfile.ProfileLock)
             {
-                GlobalProfile = cached;
-                Logger.Info($"Refreshed GlobalProfile from cache: TDP={GlobalProfile.TDP}, CPUBoost={GlobalProfile.CPUBoost}, EPP={GlobalProfile.CPUEPP}");
+                if (gameProfiles.TryGetValue(GlobalProfile.GameId, out GameProfile cached) && cached.IsValid())
+                {
+                    GlobalProfile = cached;
+                    Logger.Info($"Refreshed GlobalProfile from cache: TDP={GlobalProfile.TDP}, CPUBoost={GlobalProfile.CPUBoost}, EPP={GlobalProfile.CPUEPP}");
+                }
             }
         }
 
         public bool TryGetProfile(GameId gameId, out GameProfile gameProfile)
         {
-            // Fast path: exact match
-            if (gameProfiles.TryGetValue(gameId, out gameProfile))
+            lock (GameProfile.ProfileLock)
             {
-                return true;
-            }
+                // Fast path: exact match
+                if (gameProfiles.TryGetValue(gameId, out gameProfile))
+                {
+                    return true;
+                }
 
-            // Fallback: try matching by path only (handles name variations like "Game Name" vs "Game: Name")
-            if (!string.IsNullOrEmpty(gameId.Path))
-            {
+                // Fallback: try matching by path only (handles name variations like "Game Name" vs "Game: Name")
+                if (!string.IsNullOrEmpty(gameId.Path))
+                {
+                    foreach (var kvp in gameProfiles)
+                    {
+                        if (string.Equals(kvp.Key.Path, gameId.Path, StringComparison.OrdinalIgnoreCase))
+                        {
+                            Logger.Debug($"Profile matched by path (name mismatch: '{gameId.Name}' vs '{kvp.Key.Name}'): {gameId.Path}");
+                            gameProfile = kvp.Value;
+                            return true;
+                        }
+                    }
+                }
+
+                // Fallback: try normalized name match (removes punctuation, case-insensitive)
+                var normalizedName = NormalizeName(gameId.Name);
                 foreach (var kvp in gameProfiles)
                 {
-                    if (string.Equals(kvp.Key.Path, gameId.Path, StringComparison.OrdinalIgnoreCase))
+                    if (NormalizeName(kvp.Key.Name) == normalizedName)
                     {
-                        Logger.Debug($"Profile matched by path (name mismatch: '{gameId.Name}' vs '{kvp.Key.Name}'): {gameId.Path}");
+                        Logger.Debug($"Profile matched by normalized name: '{gameId.Name}' -> '{kvp.Key.Name}'");
                         gameProfile = kvp.Value;
                         return true;
                     }
-                }
-            }
-
-            // Fallback: try normalized name match (removes punctuation, case-insensitive)
-            var normalizedName = NormalizeName(gameId.Name);
-            foreach (var kvp in gameProfiles)
-            {
-                if (NormalizeName(kvp.Key.Name) == normalizedName)
-                {
-                    Logger.Debug($"Profile matched by normalized name: '{gameId.Name}' -> '{kvp.Key.Name}'");
-                    gameProfile = kvp.Value;
-                    return true;
                 }
             }
 
@@ -249,6 +451,32 @@ namespace XboxGamingBarHelper.Profile
             return normalized.ToString().Trim();
         }
 
+        private static string BuildUniqueProfilePath(GameId gameId)
+        {
+            string stem = Path.GetFileNameWithoutExtension(gameId.Path);
+            if (string.IsNullOrWhiteSpace(stem)) stem = gameId.Name ?? "game";
+            foreach (char bad in Path.GetInvalidFileNameChars())
+                stem = stem.Replace(bad, '_');
+
+            string folder = GetGameProfilesFolder();
+            string candidate = Path.Combine(folder, $"{stem}{XML_EXTENSION}");
+            if (!File.Exists(candidate))
+            {
+                return candidate;
+            }
+
+            // Distinct games that share a generic exe name (e.g. Shipping.exe / game.exe):
+            // disambiguate with a short stable hash of the full path/name so they don't overwrite each other.
+            string key = (gameId.Path ?? gameId.Name ?? "").ToLowerInvariant();
+            uint hash = 2166136261u;
+            foreach (char c in key)
+            {
+                hash ^= c;
+                hash *= 16777619u;
+            }
+            return Path.Combine(folder, $"{stem}_{hash:x8}{XML_EXTENSION}");
+        }
+
         public GameProfile AddNewProfile(GameId gameId)
         {
             if (TryGetProfile(gameId, out var gameProfile))
@@ -257,8 +485,9 @@ namespace XboxGamingBarHelper.Profile
                 return gameProfile;
             }
 
-            var newGameProfilePath = Path.Combine(GetGameProfilesFolder(), $"{Path.GetFileNameWithoutExtension(gameId.Path)}{XML_EXTENSION}");
-            var newGameProfile = new GameProfile(gameId.Name, gameId.Path, true, CurrentProfile.TDP, CurrentProfile.CPUBoost, CurrentProfile.CPUEPP, CurrentProfile.MaxCPUState, CurrentProfile.MinCPUState, newGameProfilePath, gameProfiles);
+            var newGameProfilePath = BuildUniqueProfilePath(gameId);
+            // Populate all fields before attaching Path/Cache so we issue ONE Save() instead of 12.
+            var newGameProfile = new GameProfile(gameId.Name, gameId.Path, true, CurrentProfile.TDP, CurrentProfile.CPUBoost, CurrentProfile.CPUEPP, CurrentProfile.MaxCPUState, CurrentProfile.MinCPUState, null, null);
             // Start from the current AutoTDP setup too. The constructor leaves it at the defaults
             // (off), so making a game profile while AutoTDP was running used to switch it off.
             newGameProfile.AutoTDPEnabled = CurrentProfile.AutoTDPEnabled;
@@ -275,6 +504,8 @@ namespace XboxGamingBarHelper.Profile
             newGameProfile.FPSLimit = current.FPSLimit;
             newGameProfile.OSPowerMode = current.OSPowerMode;
             newGameProfile.OverlayLevel = current.OverlayLevel;
+            newGameProfile.Path = newGameProfilePath;
+            newGameProfile.Cache = gameProfiles;
             newGameProfile.Save();
             Logger.Info($"Add new profile for {gameId.Name} at {newGameProfilePath}.");
             return newGameProfile;
@@ -290,28 +521,36 @@ namespace XboxGamingBarHelper.Profile
                 return false;
             }
 
-            // Find the profile by name
-            GameId? targetKey = null;
-            foreach (var kvp in gameProfiles)
+            string filePath;
+            lock (GameProfile.ProfileLock)
             {
-                if (string.Equals(kvp.Key.Name, gameName, StringComparison.OrdinalIgnoreCase))
+                // Find the profile by name
+                GameId? targetKey = null;
+                foreach (var kvp in gameProfiles)
                 {
-                    targetKey = kvp.Key;
-                    break;
+                    if (string.Equals(kvp.Key.Name, gameName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        targetKey = kvp.Key;
+                        break;
+                    }
                 }
+
+                if (!targetKey.HasValue)
+                {
+                    Logger.Warn($"No profile found for {gameName} to delete");
+                    return false;
+                }
+
+                var profile = gameProfiles[targetKey.Value];
+                filePath = profile.Path;
+
+                // Cancel any pending debounced save before removing/deleting so a queued timer
+                // cannot resurrect the deleted XML file on disk.
+                GameProfile.CancelPendingWrite(filePath);
+
+                // Remove from dictionary
+                gameProfiles.Remove(targetKey.Value);
             }
-
-            if (!targetKey.HasValue)
-            {
-                Logger.Warn($"No profile found for {gameName} to delete");
-                return false;
-            }
-
-            var profile = gameProfiles[targetKey.Value];
-            var filePath = profile.Path;
-
-            // Remove from dictionary
-            gameProfiles.Remove(targetKey.Value);
 
             // Delete the XML file
             if (!string.IsNullOrEmpty(filePath) && File.Exists(filePath))
@@ -341,11 +580,14 @@ namespace XboxGamingBarHelper.Profile
                 return null;
             }
 
-            foreach (var kvp in gameProfiles)
+            lock (GameProfile.ProfileLock)
             {
-                if (string.Equals(kvp.Key.Path, gamePath, StringComparison.OrdinalIgnoreCase))
+                foreach (var kvp in gameProfiles)
                 {
-                    return kvp.Value;
+                    if (string.Equals(kvp.Key.Path, gamePath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return kvp.Value;
+                    }
                 }
             }
 

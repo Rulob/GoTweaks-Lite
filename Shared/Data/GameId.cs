@@ -39,25 +39,8 @@ namespace Shared.Data
 
         public static bool operator ==(GameId g1, GameId g2)
         {
-            if (ReferenceEquals(g1, g2))
-                return true;
-
-            if (ReferenceEquals(g1, null) || ReferenceEquals(g2, null))
-                return false;
-
-            if (g1.Name == null && g2.Name != null || g1.Name != null && g2.Name == null)
-                return false;
-
-            if (g1.Path == null && g2.Path != null || g1.Path != null && g2.Path == null)
-                return false;
-
-            if (g1.Name == null && g2.Name == null)
-                return g1.Path == null && g2.Path == null;
-
-            if (g1.Path == null && g2.Path == null)
-                return g1.Name == null && g2.Name == null;
-
-            return g1.Name.CompareTo(g2.Name) == 0 && g1.Path.CompareTo(g2.Path) == 0;
+            return string.Equals(g1.Name, g2.Name, System.StringComparison.Ordinal)
+                && string.Equals(g1.Path, g2.Path, System.StringComparison.Ordinal);
         }
 
         public static bool operator !=(GameId p1, GameId p2)

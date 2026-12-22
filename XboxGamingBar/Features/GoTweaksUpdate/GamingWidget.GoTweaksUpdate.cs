@@ -135,12 +135,20 @@ namespace XboxGamingBar
 
                 await Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () =>
                 {
-                    if (GoTweaksUpdateOnStartCheckbox != null &&
-                        GoTweaksUpdateOnStartCheckbox.IsOn != checkOnStart)
-                        GoTweaksUpdateOnStartCheckbox.IsOn = checkOnStart;
-                    if (GoTweaksHideBannerCheckbox != null &&
-                        GoTweaksHideBannerCheckbox.IsOn != hideBanner)
-                        GoTweaksHideBannerCheckbox.IsOn = hideBanner;
+                    _isLoadingUpdatePreferenceCheckboxes = true;
+                    try
+                    {
+                        if (GoTweaksUpdateOnStartCheckbox != null &&
+                            GoTweaksUpdateOnStartCheckbox.IsOn != checkOnStart)
+                            GoTweaksUpdateOnStartCheckbox.IsOn = checkOnStart;
+                        if (GoTweaksHideBannerCheckbox != null &&
+                            GoTweaksHideBannerCheckbox.IsOn != hideBanner)
+                            GoTweaksHideBannerCheckbox.IsOn = hideBanner;
+                    }
+                    finally
+                    {
+                        _isLoadingUpdatePreferenceCheckboxes = false;
+                    }
 
                     bool showBanner = isUpdate && !string.IsNullOrWhiteSpace(url) && !hideBanner;
                     if (QuickGoTweaksUpdateTile != null)
@@ -197,8 +205,10 @@ namespace XboxGamingBar
                 }
                 var request = new ValueSet();
                 request.Add("InstallGoTweaksUpdate", _goTweaksDownloadUrl);
-                var response = await App.SendMessageAsync(request);
-                string message = "Install started.";
+                var response = await App.SendMessageAsync(request, timeoutMs: 180000);
+                string message = response == null
+                    ? "Timed out waiting for helper to download update."
+                    : "Install started.";
                 if (response != null && response.TryGetValue("GoTweaksUpdateInstallResult", out var payloadObj)
                     && payloadObj is string payload)
                 {

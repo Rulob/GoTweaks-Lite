@@ -307,6 +307,8 @@ namespace XboxGamingBarHelper.AutoTDP
         {
         }
 
+        private bool stateDirty;
+
         private void Tick()
         {
             if (!enabled.Value)
@@ -314,9 +316,10 @@ namespace XboxGamingBarHelper.AutoTDP
                 RestoreProfileTDPIfActive("AutoTDP disabled");
                 wasActivelyManaging = false;
 
-                if (integral != 0)
+                if (stateDirty || integral != 0 || isCeilingDetected || fpsHistoryCount > 0)
                 {
                     ResetState();
+                    stateDirty = false;
                 }
                 if (performanceManager.TDP != null)
                 {
@@ -327,6 +330,7 @@ namespace XboxGamingBarHelper.AutoTDP
                 TrendText = "";
                 return;
             }
+            stateDirty = true;
 
             // Check if a game is running
             var runningGame = systemManager.RunningGame.Value;
@@ -360,7 +364,7 @@ namespace XboxGamingBarHelper.AutoTDP
             {
                 currentGamePath = newGamePath;
                 currentGameName = newGameName;
-                gameStartTime = DateTime.Now;
+                gameStartTime = DateTime.UtcNow;
                 descent.Reset();
                 ResetCeilingDetectionState(log: true, reason: "new game detected");
                 Logger.Info($"AutoTDP: New game detected - '{currentGameName}' at {currentGamePath}");
@@ -416,7 +420,7 @@ namespace XboxGamingBarHelper.AutoTDP
             wasActivelyManaging = true;
 
             // Rate limit FPS sampling (250ms intervals)
-            var now = DateTime.Now;
+            var now = DateTime.UtcNow;
             if (lastUpdateTime != DateTime.MinValue)
             {
                 var elapsed = (now - lastUpdateTime).TotalMilliseconds;
@@ -447,7 +451,7 @@ namespace XboxGamingBarHelper.AutoTDP
             {
                 Logger.Info($"AutoTDP: Target FPS changed from {lastTargetFPS} to {targetFPS.Value}, resetting FPS history");
                 lastTargetFPS = targetFPS.Value;
-                lastTargetChangeTime = DateTime.Now;
+                lastTargetChangeTime = DateTime.UtcNow;
                 descent.Reset();
                 ResetCeilingDetectionState(log: true, reason: "target FPS changed");
                 fpsHistoryCount = 0;
@@ -470,7 +474,7 @@ namespace XboxGamingBarHelper.AutoTDP
 
             // Spike detection - detect sudden FPS jumps (menus opening, pause screens)
             double currentAverage = CalculateWeightedAverage();
-            bool recentTargetChange = (DateTime.Now - lastTargetChangeTime).TotalMilliseconds < TargetChangeSettleTimeMs;
+            bool recentTargetChange = (DateTime.UtcNow - lastTargetChangeTime).TotalMilliseconds < TargetChangeSettleTimeMs;
 
             if (fpsHistoryCount >= 6 && currentAverage > 0 && !recentTargetChange)
             {
@@ -693,7 +697,7 @@ namespace XboxGamingBarHelper.AutoTDP
         /// </summary>
         private void BeginFastSettle()
         {
-            fastSettleUntil = DateTime.Now.AddMilliseconds(FastSettleMs);
+            fastSettleUntil = DateTime.UtcNow.AddMilliseconds(FastSettleMs);
             fpsHistoryCount = 0;
             fpsHistoryIndex = 0;
             fpsDeltaCount = 0;
@@ -968,6 +972,8 @@ namespace XboxGamingBarHelper.AutoTDP
             IsProbing = false;
             descent.Reset();
             lastUpdateTime = DateTime.MinValue;
+            fastSettleUntil = DateTime.MinValue;
+            lastFrameTimeBufPos = uint.MaxValue;
             samplesSinceLastDecision = 0;
             tdpHistoryCount = 0;
             tdpHistoryIndex = 0;
@@ -1008,7 +1014,7 @@ namespace XboxGamingBarHelper.AutoTDP
 
         private bool IsCeilingWarmupActive()
         {
-            DateTime now = DateTime.Now;
+            DateTime now = DateTime.UtcNow;
 
             if (gameStartTime != DateTime.MinValue &&
                 (now - gameStartTime).TotalMilliseconds < CeilingWarmupAfterGameStartMs)

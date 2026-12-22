@@ -516,6 +516,12 @@ namespace XboxGamingBar
         private readonly LosslessScalingRunningProperty losslessScalingRunning;
         private readonly LosslessScalingEnabledProperty losslessScalingEnabled;
 
+        // eGPU Global Profile override properties
+        private readonly EgpuConnectedProperty egpuConnected;
+        private readonly EgpuProfileEnabledProperty egpuProfileEnabled;
+        private readonly EgpuNameProperty egpuName;
+        private bool IsEgpuOverrideActive => (egpuConnected?.Value == true) && (egpuProfileEnabled?.Value == true);
+
 
         // Legion Go properties
         private readonly LegionGoDetectedProperty legionGoDetected;
@@ -650,12 +656,6 @@ namespace XboxGamingBar
         private object controllerSliderDebouncePendingSender;
         private const int CONTROLLER_SLIDER_DEBOUNCE_MS = 300;
 
-        // Debounces the profile-storage save for Custom TDP slider drags (SPL/SPPT-Boost/
-        // FPPT-Boost) - see OnCustomTDPSliderChanged. The live hardware WMI apply has its own
-        // separate throttle (RequestCustomTDPApply) and is NOT affected by this.
-        private DispatcherTimer customTDPSaveDebounceTimer;
-        private const int CUSTOM_TDP_SAVE_DEBOUNCE_MS = 300;
-
         // Helper to check if we have a valid game (not null, not empty, not "No game detected")
         private bool HasValidGame(string gameName)
         {
@@ -784,6 +784,14 @@ namespace XboxGamingBar
             losslessScalingInstalled = new LosslessScalingInstalledProperty(this);
             losslessScalingRunning = new LosslessScalingRunningProperty();
             losslessScalingEnabled = new LosslessScalingEnabledProperty(null, this);  // driven by the Quick Settings tile
+
+            // eGPU Global Profile override properties
+            egpuConnected = new EgpuConnectedProperty();
+            egpuName = new EgpuNameProperty();
+            egpuProfileEnabled = new EgpuProfileEnabledProperty(EgpuProfileOverrideToggle, this);
+            egpuConnected.PropertyChanged += EgpuState_PropertyChanged;
+            egpuName.PropertyChanged += EgpuState_PropertyChanged;
+            egpuProfileEnabled.PropertyChanged += EgpuState_PropertyChanged;
 
 
             // Legion Go properties
@@ -959,6 +967,9 @@ namespace XboxGamingBar
                 losslessScalingInstalled,
                 losslessScalingRunning,
                 losslessScalingEnabled,
+                egpuConnected,
+                egpuProfileEnabled,
+                egpuName,
                 currentTdp,
                 autoTDPEnabled,
                 autoTDPTargetFPS,
@@ -1288,19 +1299,18 @@ namespace XboxGamingBar
 
         // Same thresholds/colors as the Quick Settings battery tile (TileStates.cs):
         // charging is always green regardless of level, then red <=20%, orange <=50%, green above.
-        private static readonly Windows.UI.Xaml.Media.SolidColorBrush _controllerBatteryGreen =
-            new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 0x6C, 0xCB, 0x5F));
-        private static readonly Windows.UI.Xaml.Media.SolidColorBrush _controllerBatteryRed =
-            new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 0xFF, 0x6B, 0x6B));
-        private static readonly Windows.UI.Xaml.Media.SolidColorBrush _controllerBatteryOrange =
-            new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 0xFF, 0xA5, 0x3D));
+        // Per-instance (never static!) because SolidColorBrush has CoreWindow UI-thread affinity.
+        private Windows.UI.Xaml.Media.SolidColorBrush _controllerBatteryGreen;
+        private Windows.UI.Xaml.Media.SolidColorBrush _controllerBatteryRed;
+        private Windows.UI.Xaml.Media.SolidColorBrush _controllerBatteryOrange;
 
         private Windows.UI.Xaml.Media.SolidColorBrush GetBatteryBrush(int percentage, bool charging = false)
         {
-            if (charging) return _controllerBatteryGreen;
-            if (percentage <= 20) return _controllerBatteryRed;
-            if (percentage <= 50) return _controllerBatteryOrange;
-            return _controllerBatteryGreen;
+            if (charging || percentage > 50)
+                return _controllerBatteryGreen ?? (_controllerBatteryGreen = new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 0x6C, 0xCB, 0x5F)));
+            if (percentage <= 20)
+                return _controllerBatteryRed ?? (_controllerBatteryRed = new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 0xFF, 0x6B, 0x6B)));
+            return _controllerBatteryOrange ?? (_controllerBatteryOrange = new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 0xFF, 0xA5, 0x3D)));
         }
 
         private void LegionControllerVidPid_PropertyChanged(object sender, System.ComponentModel.PropertyChangedEventArgs e)
@@ -1528,6 +1538,13 @@ namespace XboxGamingBar
             bool on = PerGameProfileToggle.IsOn;
             bool fromHelper = perGameProfile?.IsUpdatingUI == true;
 
+            if (on && !fromHelper && IsEgpuOverrideActive)
+            {
+                Logger.Info("Per-game profile toggle blocked while eGPU Global Profile override is active");
+                PerGameProfileToggle.IsOn = false;
+                return;
+            }
+
             if (on && !fromHelper && !HasValidGame(currentGameName))
             {
                 Logger.Warn($"Cannot enable per-game profile without a valid game (currentGameName='{currentGameName}'), forcing toggle OFF");
@@ -1599,15 +1616,58 @@ namespace XboxGamingBar
             }
         }
 
+        private void EgpuState_PropertyChanged(object sender, System.ComponentModel.PropertyChangedEventArgs e)
+        {
+            if (isUnloading || Dispatcher == null) return;
+            _ = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () =>
+            {
+                if (isUnloading) return;
+                UpdateActiveProfileIndicator();
+                UpdateProfileDisplay();
+            });
+        }
+
         /// <summary>
-        /// Shows which profile is active in the header. The helper decides that (per-game profile
-        /// in use for the running game, else Global); the per-game toggle mirrors its state.
+        /// Shows which profile is active in the header. The helper decides that (eGPU Global when
+        /// docked with override enabled, else per-game profile in use for the running game, else
+        /// Global); the per-game toggle mirrors its state.
         /// </summary>
         private void UpdateActiveProfileIndicator()
         {
-            bool perGame = (PerGameProfileToggle?.IsOn ?? false) && HasValidGame(currentGameName);
-            ActiveProfileText.Text = perGame ? currentGameName : "Global Settings";
-            currentProfileName = perGame ? $"Game_{currentGameName}" : "Global";
+            bool egpuActive = IsEgpuOverrideActive;
+            bool perGame = !egpuActive && (PerGameProfileToggle?.IsOn ?? false) && HasValidGame(currentGameName);
+
+            if (egpuActive)
+            {
+                string gpuName = egpuName?.Value;
+                ActiveProfileText.Text = string.IsNullOrWhiteSpace(gpuName)
+                    ? "eGPU Global"
+                    : $"eGPU Global · {gpuName}";
+                currentProfileName = "eGPU_Global";
+            }
+            else
+            {
+                ActiveProfileText.Text = perGame ? currentGameName : "Global Settings";
+                currentProfileName = perGame ? $"Game_{currentGameName}" : "Global";
+            }
+
+            if (PerGameProfileToggle != null)
+            {
+                PerGameProfileToggle.IsEnabled = !egpuActive && HasValidGame(currentGameName);
+            }
+            if (DetectedGameText != null && egpuActive)
+            {
+                DetectedGameText.Text = HasValidGame(currentGameName)
+                    ? $"{currentGameName} (paused — eGPU override)"
+                    : "Game profiles paused (eGPU override)";
+            }
+            else if (DetectedGameText != null && !egpuActive)
+            {
+                DetectedGameText.Text = HasValidGame(currentGameName)
+                    ? currentGameName
+                    : "No game detected";
+            }
+
             Logger.Info($"Active profile updated to: {ActiveProfileText.Text}");
 
             // Start scrolling animation if text is too long

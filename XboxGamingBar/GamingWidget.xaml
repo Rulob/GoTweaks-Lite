@@ -1960,6 +1960,132 @@
                             </StackPanel>
                         </Border>
 
+                        <!-- eGPU Global Profile Section -->
+                        <TextBlock Text="eGPU GLOBAL PROFILE" Style="{StaticResource SectionLabelStyle}" Margin="0,8,0,0"/>
+
+                        <Border x:Name="EgpuProfileCard" Style="{StaticResource CardStyle}">
+                            <StackPanel Spacing="10">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="2">
+                                        <TextBlock Text="Override all profiles when docked" FontSize="13" FontWeight="SemiBold" Foreground="#FFFFFF"/>
+                                        <TextBlock x:Name="EgpuStatusText"
+                                                   Text="No eGPU detected"
+                                                   FontSize="12"
+                                                   TextWrapping="Wrap"
+                                                   Foreground="{StaticResource MutedTextBrush}"/>
+                                    </StackPanel>
+                                    <ToggleSwitch x:Name="EgpuProfileOverrideToggle"
+                                                  Grid.Column="1"
+                                                  Style="{StaticResource ModernToggleStyle}"
+                                                  IsOn="True"
+                                                  VerticalAlignment="Center"/>
+                                </Grid>
+
+                                <Border x:Name="EgpuProfileSimple" Background="{StaticResource CardInsetBrush}" CornerRadius="6" Padding="12,2,12,8">
+                                    <StackPanel>
+                                        <StackPanel x:Name="EgpuProfileTDPModeRow" Visibility="Collapsed">
+                                            <Grid Margin="0,8,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="TDP Mode" FontSize="12" Foreground="#B9C0CC"/>
+                                                <TextBlock Grid.Column="1" x:Name="EgpuProfileTDPModeText" Text="Performance" FontSize="12" FontWeight="SemiBold" Foreground="#FFFFFF" HorizontalAlignment="Right"/>
+                                            </Grid>
+                                            <Border Height="1" Background="#22FFFFFF" Margin="0,8,0,0"/>
+                                        </StackPanel>
+
+                                        <StackPanel>
+                                            <Grid Margin="0,8,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="TDP" FontSize="12" Foreground="#B9C0CC"/>
+                                                <TextBlock Grid.Column="1" x:Name="EgpuProfileTDPText" Text="25W" FontSize="12" FontWeight="SemiBold" Foreground="#FFFFFF" HorizontalAlignment="Right"/>
+                                            </Grid>
+                                            <Border Height="1" Background="#22FFFFFF" Margin="0,8,0,0"/>
+                                        </StackPanel>
+
+                                        <StackPanel>
+                                            <Grid Margin="0,8,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="CPU Boost" FontSize="12" Foreground="#B9C0CC"/>
+                                                <TextBlock Grid.Column="1" x:Name="EgpuProfileCPUBoostText" Text="On" FontSize="12" FontWeight="SemiBold" Foreground="#FFFFFF" HorizontalAlignment="Right"/>
+                                            </Grid>
+                                            <Border Height="1" Background="#22FFFFFF" Margin="0,8,0,0"/>
+                                        </StackPanel>
+
+                                        <StackPanel>
+                                            <Grid Margin="0,8,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="CPU EPP" FontSize="12" Foreground="#B9C0CC"/>
+                                                <TextBlock Grid.Column="1" x:Name="EgpuProfileCPUEPPText" Text="80" FontSize="12" FontWeight="SemiBold" Foreground="#FFFFFF" HorizontalAlignment="Right"/>
+                                            </Grid>
+                                            <Border Height="1" Background="#22FFFFFF" Margin="0,8,0,0"/>
+                                        </StackPanel>
+
+                                        <StackPanel>
+                                            <Grid Margin="0,8,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="CPU State" FontSize="12" Foreground="#B9C0CC"/>
+                                                <TextBlock Grid.Column="1" x:Name="EgpuProfileCPUStateText" Text="5-100%" FontSize="12" FontWeight="SemiBold" Foreground="#FFFFFF" HorizontalAlignment="Right"/>
+                                            </Grid>
+                                            <Border Height="1" Background="#22FFFFFF" Margin="0,8,0,0"/>
+                                        </StackPanel>
+
+                                        <StackPanel>
+                                            <Grid Margin="0,8,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="FPS Limit" FontSize="12" Foreground="#B9C0CC"/>
+                                                <TextBlock Grid.Column="1" x:Name="EgpuProfileFPSLimitText" Text="Off" FontSize="12" FontWeight="SemiBold" Foreground="#FFFFFF" HorizontalAlignment="Right"/>
+                                            </Grid>
+                                            <Border Height="1" Background="#22FFFFFF" Margin="0,8,0,0"/>
+                                        </StackPanel>
+
+                                        <StackPanel>
+                                            <Grid Margin="0,8,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="Power Mode" FontSize="12" Foreground="#B9C0CC"/>
+                                                <TextBlock Grid.Column="1" x:Name="EgpuProfilePowerModeText" Text="Unchanged" FontSize="12" FontWeight="SemiBold" Foreground="#FFFFFF" HorizontalAlignment="Right"/>
+                                            </Grid>
+                                            <Border Height="1" Background="#22FFFFFF" Margin="0,8,0,0"/>
+                                        </StackPanel>
+
+                                        <StackPanel>
+                                            <Grid Margin="0,8,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="Overlay Level" FontSize="12" Foreground="#B9C0CC"/>
+                                                <TextBlock Grid.Column="1" x:Name="EgpuProfileOverlayLevelText" Text="Off" FontSize="12" FontWeight="SemiBold" Foreground="#FFFFFF" HorizontalAlignment="Right"/>
+                                            </Grid>
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+
                         <!-- Game Profile Card (shown when game is detected) -->
                         <Border x:Name="GameProfileCard" Style="{StaticResource CardStyle}" Visibility="Collapsed" Margin="0,8,0,0">
                             <StackPanel>
@@ -2913,7 +3039,7 @@
                                                    Foreground="#B9C0CC"
                                                    VerticalAlignment="Center"/>
                                         <TextBlock x:Name="AboutVersionText"
-                                                   Text="0.3.98.0"
+                                                   Text="2.2"
                                                    FontSize="14"
                                                    Foreground="{StaticResource SystemAccentBrush}"
                                                    FontWeight="SemiBold"

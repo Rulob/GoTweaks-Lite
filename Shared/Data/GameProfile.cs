@@ -12,6 +12,7 @@ namespace Shared.Data
     public struct GameProfile
     {
         public const string GLOBAL_PROFILE_NAME = "global";
+        public const string EGPU_GLOBAL_PROFILE_NAME = "egpu-global";
 
         private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
 
@@ -31,7 +32,7 @@ namespace Shared.Data
         {
             get
             {
-                if (IsGlobalProfile)
+                if (IsAnyGlobalProfile)
                 {
                     // Logger.Warn("Per-game profile is preferred over global profile.");
                     return false;
@@ -41,7 +42,7 @@ namespace Shared.Data
             }
             set
             {
-                if (IsGlobalProfile)
+                if (IsAnyGlobalProfile)
                 {
                     Logger.Warn("Can't change \"Use\" property of global profile.");
                     return;
@@ -1089,6 +1090,8 @@ namespace Shared.Data
         public string Path;
 
         public bool IsGlobalProfile { get { return string.Compare(GameId.Name, GLOBAL_PROFILE_NAME) == 0; } }
+        public bool IsEgpuGlobalProfile { get { return string.Compare(GameId.Name, EGPU_GLOBAL_PROFILE_NAME) == 0; } }
+        public bool IsAnyGlobalProfile { get { return IsGlobalProfile || IsEgpuGlobalProfile; } }
 
         [XmlIgnore]
         private IDictionary<GameId, GameProfile> cache;
@@ -1226,10 +1229,11 @@ namespace Shared.Data
         /// collapsing bursts of changes into a single write.
         /// </summary>
         private const int SaveDebounceMs = 250;
-        private static readonly ConcurrentDictionary<string, GameProfile> PendingWrites
-            = new ConcurrentDictionary<string, GameProfile>(System.StringComparer.OrdinalIgnoreCase);
-        private static readonly ConcurrentDictionary<string, Timer> PendingTimers
-            = new ConcurrentDictionary<string, Timer>(System.StringComparer.OrdinalIgnoreCase);
+        private static readonly object SaveQueueLock = new object();
+        private static readonly Dictionary<string, GameProfile> PendingWrites
+            = new Dictionary<string, GameProfile>(System.StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, Timer> PendingTimers
+            = new Dictionary<string, Timer>(System.StringComparer.OrdinalIgnoreCase);
 
         public void Save()
         {
@@ -1247,16 +1251,38 @@ namespace Shared.Data
                 return;
             }
 
-            // Queue the disk write; coalesce bursts of changes into a single debounced write.
-            PendingWrites[Path] = this;
-
-            var newTimer = new Timer(FlushPendingWrite, Path, SaveDebounceMs, Timeout.Infinite);
-            if (PendingTimers.TryGetValue(Path, out var existing))
+            // Queue the disk write atomically with timer replacement so concurrent Save() and
+            // FlushPendingWrite() calls can never leak timers or overwrite newer snapshots.
+            lock (SaveQueueLock)
             {
-                // Cancel and dispose the previous timer to reset the debounce window.
-                existing.Dispose();
+                PendingWrites[Path] = this;
+                if (PendingTimers.TryGetValue(Path, out var existing))
+                {
+                    existing.Change(SaveDebounceMs, Timeout.Infinite);
+                }
+                else
+                {
+                    PendingTimers[Path] = new Timer(FlushPendingWrite, Path, SaveDebounceMs, Timeout.Infinite);
+                }
             }
-            PendingTimers[Path] = newTimer;
+        }
+
+        /// <summary>
+        /// Cancels any pending debounced save for <paramref name="path"/> (e.g. before deleting a profile)
+        /// so a queued timer cannot resurrect a deleted XML file.
+        /// </summary>
+        public static void CancelPendingWrite(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            lock (SaveQueueLock)
+            {
+                PendingWrites.Remove(path);
+                if (PendingTimers.TryGetValue(path, out var timer))
+                {
+                    PendingTimers.Remove(path);
+                    timer.Dispose();
+                }
+            }
         }
 
         /// <summary>
@@ -1265,17 +1291,23 @@ namespace Shared.Data
         private static void FlushPendingWrite(object state)
         {
             var path = (string)state;
-            if (!PendingWrites.TryRemove(path, out var profile))
-            {
-                return;
-            }
-            if (PendingTimers.TryRemove(path, out var timer))
-            {
-                timer.Dispose();
-            }
-
+            GameProfile profile;
             lock (ProfileLock)
             {
+                lock (SaveQueueLock)
+                {
+                    if (!PendingWrites.TryGetValue(path, out profile))
+                    {
+                        return;
+                    }
+                    PendingWrites.Remove(path);
+                    if (PendingTimers.TryGetValue(path, out var timer))
+                    {
+                        PendingTimers.Remove(path);
+                        timer.Dispose();
+                    }
+                }
+
                 XmlHelper.ToXMLFile(profile, path);
             }
         }
@@ -1285,7 +1317,12 @@ namespace Shared.Data
         /// </summary>
         public static void FlushAllPendingWrites()
         {
-            foreach (var path in PendingWrites.Keys)
+            List<string> paths;
+            lock (SaveQueueLock)
+            {
+                paths = new List<string>(PendingWrites.Keys);
+            }
+            foreach (var path in paths)
             {
                 FlushPendingWrite(path);
             }

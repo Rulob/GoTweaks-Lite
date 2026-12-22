@@ -202,10 +202,18 @@ namespace XboxGamingBarHelper.Settings
             return null;
         }
 
+        private static readonly object _fallbackLock = new object();
+
         private static void SaveFallback()
         {
             if (_fallbackSettingsPath == null || _fallbackSettings == null)
                 return;
+
+            string json;
+            lock (_fallbackLock)
+            {
+                json = JsonSerializer.Serialize(_fallbackSettings);
+            }
 
             System.Threading.Mutex mutex = null;
             bool locked = false;
@@ -214,7 +222,6 @@ namespace XboxGamingBarHelper.Settings
                 mutex = new System.Threading.Mutex(false, SettingsFileMutexName);
                 try { locked = mutex.WaitOne(2000); } catch (System.Threading.AbandonedMutexException) { locked = true; }
 
-                var json = JsonSerializer.Serialize(_fallbackSettings);
                 // Atomic write: stage to a temp sibling, then rename over the target. This
                 // prevents another process from reading a half-written file and wiping keys.
                 var tempPath = _fallbackSettingsPath + ".tmp";
@@ -270,7 +277,13 @@ namespace XboxGamingBarHelper.Settings
             }
             else if (_fallbackSettings != null)
             {
-                if (_fallbackSettings.TryGetValue(key, out var obj))
+                object obj;
+                bool found;
+                lock (_fallbackLock)
+                {
+                    found = _fallbackSettings.TryGetValue(key, out obj);
+                }
+                if (found)
                 {
                     try
                     {
@@ -314,7 +327,10 @@ namespace XboxGamingBarHelper.Settings
             // and settings must be readable from either.
             if (_fallbackSettings != null)
             {
-                _fallbackSettings[key] = value;
+                lock (_fallbackLock)
+                {
+                    _fallbackSettings[key] = value;
+                }
                 SaveFallback();
             }
         }
@@ -337,9 +353,17 @@ namespace XboxGamingBarHelper.Settings
                 catch { }
             }
 
-            if (_fallbackSettings != null && _fallbackSettings.Remove(key))
+            if (_fallbackSettings != null)
             {
-                SaveFallback();
+                bool removed;
+                lock (_fallbackLock)
+                {
+                    removed = _fallbackSettings.Remove(key);
+                }
+                if (removed)
+                {
+                    SaveFallback();
+                }
             }
         }
     }

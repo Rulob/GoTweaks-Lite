@@ -53,6 +53,10 @@ namespace XboxGamingBarHelper.Services
             }
         }
 
+        // Serializes concurrent CheckAsync calls (startup retries + manual widget requests).
+        private static readonly SemaphoreSlim _checkGate = new SemaphoreSlim(1, 1);
+        private static readonly object _cacheLock = new object();
+
         // The last full driver list from pcsupport, kept so a failed check can still show it.
         private static List<DriverEntry> _lastCatalog;
         private static string _lastCatalogMachineType;
@@ -63,23 +67,29 @@ namespace XboxGamingBarHelper.Services
 
         private const int PcSupportAttempts = 3;
 
+        internal static bool IsTrustedLenovoHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            var h = host.ToLowerInvariant();
+            return h == "lenovo.com" || h.EndsWith(".lenovo.com", StringComparison.Ordinal);
+        }
+
+        private static List<DriverEntry> CloneCatalog(List<DriverEntry> catalog)
+        {
+            if (catalog == null) return new List<DriverEntry>();
+            return catalog.Select(d => new DriverEntry
+            {
+                Name = d.Name,
+                Category = d.Category,
+                Version = d.Version,
+                ReleaseDate = d.ReleaseDate,
+                DownloadUrl = d.DownloadUrl,
+                Severity = d.Severity,
+            }).ToList();
+        }
+
         private static HttpClient CreateHttpClient()
         {
-            // .NET Framework 4.8 defaults ServicePointManager.SecurityProtocol to
-            // SystemDefault, which on older Windows installs still lets SSL3/TLS1.0
-            // attempts happen first. Lenovo's download CDN rejects anything below
-            // TLS 1.2 — without this line the request silently hangs until timeout
-            // and we log nothing useful. Explicitly prefer TLS 1.2+ (the | keeps
-            // any newer protocol the OS adds in the future).
-            try
-            {
-                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-                // Tls13 = 12288. Using the raw int so this still compiles on
-                // .NET Framework 4.8 build targets that don't expose the enum.
-                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)12288;
-            }
-            catch { /* best-effort; don't block HttpClient creation */ }
-
             var client = new HttpClient
             {
                 Timeout = TimeSpan.FromSeconds(12),
@@ -102,82 +112,104 @@ namespace XboxGamingBarHelper.Services
         /// </summary>
         public static async Task<DriverUpdateResult> CheckAsync()
         {
-            var result = new DriverUpdateResult();
+            await _checkGate.WaitAsync().ConfigureAwait(false);
             try
             {
-                PopulateMachineInfo(result);
-                if (!result.IsLenovo)
-                {
-                    result.ErrorMessage = "Not running on a Lenovo device (WMI manufacturer mismatch).";
-                    return result;
-                }
-
-                result.DriverPageUrl = BuildDriverPageUrl(result.MachineTypeCode);
-
-                // Best-effort live fetch. Don't let a slow/blocked Lenovo
-                // endpoint block the widget's response — the HttpClient has
-                // its own 12 s timeout.
+                var result = new DriverUpdateResult();
                 try
                 {
-                    var (drivers, fetchError) = await TryFetchDriversAsync(result.MachineTypeCode);
-                    result.Drivers = drivers;
-                    result.FetchError = fetchError;
-                    result.LiveFetchSucceeded = fetchError.Length == 0;
-                }
-                catch (Exception ex)
-                {
-                    Logger.Debug($"Lenovo driver API probe failed: {ex.Message}");
-                    result.Drivers = new List<DriverEntry>();
-                    result.LiveFetchSucceeded = false;
-                    result.FetchError = ex.Message;
-                }
+                    PopulateMachineInfo(result);
+                    if (!result.IsLenovo)
+                    {
+                        result.ErrorMessage = "Not running on a Lenovo device (WMI manufacturer mismatch).";
+                        return result;
+                    }
 
-                if (result.FetchError.Length > 0)
-                {
-                    // Only the sparse LSU fallback (or nothing) came back. Prefer the last full
-                    // list for this machine; otherwise say the list is incomplete.
-                    if (_lastCatalog != null && _lastCatalogMachineType == result.MachineTypeCode)
-                        result.Drivers = _lastCatalog;
-                    else
-                        result.ListIncomplete = true;
-                    Logger.Warn($"Lenovo driver list: pcsupport unavailable ({result.FetchError}); showing {(result.ListIncomplete ? "the LSU fallback" : "the previous list")} with {result.Drivers.Count} entries");
-                }
-                else if (result.Drivers.Count > 0)
-                {
-                    _lastCatalog = result.Drivers;
-                    _lastCatalogMachineType = result.MachineTypeCode;
-                }
+                    result.DriverPageUrl = BuildDriverPageUrl(result.MachineTypeCode);
 
-                // Once we have the catalog entries, match each one against the
-                // locally-installed driver snapshot so the widget can show
-                // installed-vs-latest and tag each row as up-to-date / update
-                // available / not installed. BIOS is compared against the
-                // Win32_BIOS version we already read; everything else comes
-                // from Win32_PnPSignedDriver.
-                if (result.Drivers.Count > 0)
-                {
+                    // Best-effort live fetch. Don't let a slow/blocked Lenovo
+                    // endpoint block the widget's response — the HttpClient has
+                    // its own 12 s timeout.
                     try
                     {
-                        var index = BuildInstalledDriverIndex(result.BiosVersion);
-                        foreach (var entry in result.Drivers)
-                        {
-                            PopulateInstalledStatus(entry, index);
-                        }
+                        var (drivers, fetchError) = await TryFetchDriversAsync(result.MachineTypeCode);
+                        result.Drivers = drivers;
+                        result.FetchError = fetchError;
+                        result.LiveFetchSucceeded = fetchError.Length == 0;
                     }
                     catch (Exception ex)
                     {
-                        Logger.Warn($"Installed driver comparison threw: {ex.Message}");
+                        Logger.Debug($"Lenovo driver API probe failed: {ex.Message}");
+                        result.Drivers = new List<DriverEntry>();
+                        result.LiveFetchSucceeded = false;
+                        result.FetchError = ex.Message;
+                    }
+
+                    if (result.FetchError.Length > 0)
+                    {
+                        // Only the sparse LSU fallback (or nothing) came back. Clone the last full
+                        // catalog so we never mutate entries still referenced by _lastResult.
+                        List<DriverEntry> prevCatalog;
+                        string prevMt;
+                        lock (_cacheLock)
+                        {
+                            prevCatalog = _lastCatalog;
+                            prevMt = _lastCatalogMachineType;
+                        }
+                        if (prevCatalog != null && prevMt == result.MachineTypeCode)
+                            result.Drivers = CloneCatalog(prevCatalog);
+                        else
+                            result.ListIncomplete = true;
+                        Logger.Warn($"Lenovo driver list: pcsupport unavailable ({result.FetchError}); showing {(result.ListIncomplete ? "the LSU fallback" : "the previous list")} with {result.Drivers.Count} entries");
+                    }
+                    else if (result.Drivers.Count > 0)
+                    {
+                        lock (_cacheLock)
+                        {
+                            _lastCatalog = CloneCatalog(result.Drivers);
+                            _lastCatalogMachineType = result.MachineTypeCode;
+                        }
+                    }
+
+                    // Once we have the catalog entries, match each one against the
+                    // locally-installed driver snapshot so the widget can show
+                    // installed-vs-latest and tag each row as up-to-date / update
+                    // available / not installed. BIOS is compared against the
+                    // Win32_BIOS version we already read; everything else comes
+                    // from Win32_PnPSignedDriver.
+                    if (result.Drivers.Count > 0)
+                    {
+                        try
+                        {
+                            var index = BuildInstalledDriverIndex(result.BiosVersion);
+                            foreach (var entry in result.Drivers)
+                            {
+                                PopulateInstalledStatus(entry, index);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Warn($"Installed driver comparison threw: {ex.Message}");
+                        }
                     }
                 }
+                catch (Exception ex)
+                {
+                    Logger.Warn($"LenovoDriverCheckService.CheckAsync threw: {ex.Message}");
+                    result.ErrorMessage = ex.Message;
+                }
+                result.CheckedAtUtc = DateTime.UtcNow;
+                // Don't overwrite a still-fresh full result with an offline failure.
+                if (string.IsNullOrEmpty(result.FetchError) || FreshResult == null)
+                {
+                    _lastResult = result;
+                }
+                return result;
             }
-            catch (Exception ex)
+            finally
             {
-                Logger.Warn($"LenovoDriverCheckService.CheckAsync threw: {ex.Message}");
-                result.ErrorMessage = ex.Message;
+                _checkGate.Release();
             }
-            result.CheckedAtUtc = DateTime.UtcNow;
-            _lastResult = result;
-            return result;
         }
 
         /// <summary>
@@ -196,7 +228,7 @@ namespace XboxGamingBarHelper.Services
             Logger.Info($"BatchInstallAsync: starting — {urls.Count} url(s)");
 
             // Phase 1: parallel download (throttled to 4).
-            var downloadSemaphore = new SemaphoreSlim(4);
+            using var downloadSemaphore = new SemaphoreSlim(4);
             var localPaths = new string[urls.Count];
             var downloadErrors = new string[urls.Count];
             var downloadTasks = new List<Task>();
@@ -209,9 +241,11 @@ namespace XboxGamingBarHelper.Services
                     await downloadSemaphore.WaitAsync();
                     try
                     {
-                        var (path, err) = await DownloadToTempAsync(url);
+                        var (path, err) = await DownloadToTempAsync(url, idx);
                         localPaths[idx] = path;
                         downloadErrors[idx] = err;
+                        if (!string.IsNullOrEmpty(err))
+                            Logger.Warn($"BatchInstallAsync: download[{idx}] failed ({url}) — {err}");
                     }
                     finally { downloadSemaphore.Release(); }
                 }));
@@ -236,7 +270,7 @@ namespace XboxGamingBarHelper.Services
                         FileName = path,
                         UseShellExecute = true,
                     };
-                    System.Diagnostics.Process.Start(psi);
+                    using var proc = System.Diagnostics.Process.Start(psi);
                     launched++;
                     // Brief delay so successive installers don't race on the
                     // Windows Installer service mutex.
@@ -249,11 +283,14 @@ namespace XboxGamingBarHelper.Services
             }
 
             Logger.Info($"BatchInstallAsync: launched {launched}/{urls.Count}");
-            return "{\"success\":" + (launched > 0 ? "true" : "false") +
-                   ",\"total\":" + urls.Count +
-                   ",\"downloaded\":" + downloadedOk +
-                   ",\"launched\":" + launched +
-                   ",\"message\":\"Launched " + launched + " of " + urls.Count + " installers.\"}";
+            return JsonSerializer.Serialize(new
+            {
+                success = launched > 0,
+                total = urls.Count,
+                downloaded = downloadedOk,
+                launched,
+                message = $"Launched {launched} of {urls.Count} installers.",
+            });
         }
 
         /// <summary>
@@ -261,34 +298,44 @@ namespace XboxGamingBarHelper.Services
         /// paths. Returns (absolute file path, null) on success or (null, error
         /// message) on failure. Host/scheme validation matches single install.
         /// </summary>
-        private static async Task<(string path, string error)> DownloadToTempAsync(string url)
+        private static async Task<(string path, string error)> DownloadToTempAsync(string url, int? uniqueIndex = null)
         {
             if (string.IsNullOrWhiteSpace(url)) return (null, "Missing URL");
             Uri uri;
             try { uri = new Uri(url); }
             catch { return (null, "Invalid URL"); }
-            if (uri.Scheme != "https") return (null, "Not https");
-            var host = uri.Host.ToLowerInvariant();
-            if (!host.EndsWith("lenovo.com")) return (null, "Host not allowed: " + host);
+            if (uri.Scheme != Uri.UriSchemeHttps) return (null, "Only https URLs are accepted.");
+            if (!IsTrustedLenovoHost(uri.Host)) return (null, "Host not allowed: " + uri.Host);
 
             string fileName = System.IO.Path.GetFileName(uri.LocalPath);
             if (string.IsNullOrWhiteSpace(fileName)) fileName = "lenovo_installer";
             foreach (var bad in System.IO.Path.GetInvalidFileNameChars())
                 fileName = fileName.Replace(bad, '_');
+            if (uniqueIndex.HasValue)
+            {
+                string stem = System.IO.Path.GetFileNameWithoutExtension(fileName);
+                string ext = System.IO.Path.GetExtension(fileName);
+                fileName = $"{stem}_{uniqueIndex.Value}{ext}";
+            }
 
             string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "GoTweaksLenovoInstallers");
             try { System.IO.Directory.CreateDirectory(dir); }
             catch (Exception ex) { return (null, "Temp dir: " + ex.Message); }
 
             string target = System.IO.Path.Combine(dir, fileName);
+            Logger.Info($"DownloadToTempAsync: downloading {url} -> {target}");
             try
             {
-                using var response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+                using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+                using var response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+                var finalUri = response.RequestMessage?.RequestUri;
+                if (finalUri != null && (finalUri.Scheme != Uri.UriSchemeHttps || !IsTrustedLenovoHost(finalUri.Host)))
+                    return (null, "Redirected to untrusted host: " + finalUri.Host);
                 if (!response.IsSuccessStatusCode)
-                    return (null, "HTTP " + (int)response.StatusCode);
-                using (var src = await response.Content.ReadAsStreamAsync())
+                    return (null, "HTTP " + (int)response.StatusCode + " from Lenovo CDN.");
+                using (var src = await response.Content.ReadAsStreamAsync(cts.Token))
                 using (var dst = System.IO.File.Create(target))
-                    await src.CopyToAsync(dst);
+                    await src.CopyToAsync(dst, cts.Token);
                 return (target, null);
             }
             catch (Exception ex)
@@ -302,100 +349,51 @@ namespace XboxGamingBarHelper.Services
         /// it. Returns a small JSON blob the widget can inspect (the caller
         /// wraps it in a pipe response). The helper is elevated so launching
         /// a Lenovo EXE here avoids a second UAC prompt for the user.
-        ///
-        /// Security notes:
-        /// - URLs are accepted only if they're HTTPS on a Lenovo-owned host
-        ///   (download.lenovo.com / pcsupport.lenovo.com). Other hosts are
-        ///   rejected so this endpoint can't be abused as a general-purpose
-        ///   "download + run" primitive.
-        /// - The filename comes from the URL path only — no server-provided
-        ///   Content-Disposition is used. We sanitise it to disallow path
-        ///   separators before writing to the temp directory.
-        /// - Non-EXE payloads (readmes, zips, etc.) are still downloaded but
-        ///   only .exe / .msi files are launched automatically.
         /// </summary>
         public static async Task<string> InstallDriverAsync(string url)
         {
             if (string.IsNullOrWhiteSpace(url))
-                return "{\"success\":false,\"message\":\"Missing download URL.\"}";
+                return JsonSerializer.Serialize(new { success = false, message = "Missing download URL." });
 
-            Uri uri;
-            try { uri = new Uri(url); }
-            catch { return "{\"success\":false,\"message\":\"Invalid URL.\"}"; }
-
-            if (uri.Scheme != "https")
-                return "{\"success\":false,\"message\":\"Only https URLs are accepted.\"}";
-            var host = uri.Host.ToLowerInvariant();
-            bool trusted = host.EndsWith("lenovo.com") || host.EndsWith("download.lenovo.com");
-            if (!trusted)
-                return "{\"success\":false,\"message\":\"Host not allowed: " + host + "\"}";
-
-            string fileName = System.IO.Path.GetFileName(uri.LocalPath);
-            if (string.IsNullOrWhiteSpace(fileName)) fileName = "lenovo_installer";
-            // Strip any path chars that managed to survive — GetFileName
-            // should have handled this, but belt-and-suspenders.
-            foreach (var bad in System.IO.Path.GetInvalidFileNameChars())
+            var (targetPath, downloadError) = await DownloadToTempAsync(url);
+            if (downloadError != null || string.IsNullOrEmpty(targetPath))
             {
-                fileName = fileName.Replace(bad, '_');
+                Logger.Warn($"InstallDriverAsync: download failed — {downloadError}");
+                return JsonSerializer.Serialize(new { success = false, message = "Download failed: " + downloadError });
             }
 
-            string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "GoTweaksLenovoInstallers");
-            try { System.IO.Directory.CreateDirectory(dir); }
-            catch (Exception ex)
-            {
-                return "{\"success\":false,\"message\":\"Couldn't create temp dir: " + ex.Message.Replace("\"", "'") + "\"}";
-            }
-
-            string targetPath = System.IO.Path.Combine(dir, fileName);
-            Logger.Info($"InstallDriverAsync: downloading {url} -> {targetPath}");
-            try
-            {
-                using var response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
-                if (!response.IsSuccessStatusCode)
-                {
-                    return "{\"success\":false,\"message\":\"HTTP " + (int)response.StatusCode + " from Lenovo CDN.\"}";
-                }
-                using (var src = await response.Content.ReadAsStreamAsync())
-                using (var dst = System.IO.File.Create(targetPath))
-                {
-                    await src.CopyToAsync(dst);
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.Warn($"InstallDriverAsync: download failed — {ex.Message}");
-                return "{\"success\":false,\"message\":\"Download failed: " + ex.Message.Replace("\"", "'") + "\"}";
-            }
-
+            string fileName = System.IO.Path.GetFileName(targetPath);
             string ext = (System.IO.Path.GetExtension(targetPath) ?? "").ToLowerInvariant();
             bool launchable = ext == ".exe" || ext == ".msi";
             if (!launchable)
             {
                 Logger.Info($"InstallDriverAsync: downloaded {fileName} but not launchable ({ext}), user must open manually.");
-                string safePath = targetPath.Replace("\\", "\\\\").Replace("\"", "'");
-                return "{\"success\":true,\"launched\":false,\"path\":\"" + safePath + "\",\"message\":\"Downloaded. Open the file manually to install.\"}";
+                return JsonSerializer.Serialize(new
+                {
+                    success = true,
+                    launched = false,
+                    path = targetPath,
+                    message = "Downloaded. Open the file manually to install.",
+                });
             }
 
             try
             {
-                // UseShellExecute lets the OS handle .msi via msiexec and .exe
-                // with its embedded manifest (which often requires admin — the
-                // helper already runs elevated, so the child inherits that).
                 var psi = new System.Diagnostics.ProcessStartInfo
                 {
                     FileName = targetPath,
                     UseShellExecute = true,
                 };
-                System.Diagnostics.Process.Start(psi);
+                using var proc = System.Diagnostics.Process.Start(psi);
             }
             catch (Exception ex)
             {
                 Logger.Warn($"InstallDriverAsync: launch failed — {ex.Message}");
-                return "{\"success\":false,\"message\":\"Launch failed: " + ex.Message.Replace("\"", "'") + "\"}";
+                return JsonSerializer.Serialize(new { success = false, message = "Launch failed: " + ex.Message });
             }
 
             Logger.Info($"InstallDriverAsync: launched {fileName}");
-            return "{\"success\":true,\"launched\":true,\"message\":\"Installer launched.\"}";
+            return JsonSerializer.Serialize(new { success = true, launched = true, message = "Installer launched." });
         }
 
         /// <summary>Reads Lenovo-specific WMI fields: machine type, model, BIOS version.</summary>
@@ -404,12 +402,16 @@ namespace XboxGamingBarHelper.Services
             try
             {
                 using var csp = new ManagementObjectSearcher("SELECT Vendor, Name, Version FROM Win32_ComputerSystemProduct");
-                foreach (ManagementObject obj in csp.Get())
+                using var cspResults = csp.Get();
+                foreach (ManagementObject obj in cspResults)
                 {
-                    result.Manufacturer = obj["Vendor"]?.ToString()?.Trim() ?? "";
-                    result.Model = obj["Name"]?.ToString()?.Trim() ?? "";
-                    result.ModelVersion = obj["Version"]?.ToString()?.Trim() ?? "";
-                    break;
+                    using (obj)
+                    {
+                        result.Manufacturer = obj["Vendor"]?.ToString()?.Trim() ?? "";
+                        result.Model = obj["Name"]?.ToString()?.Trim() ?? "";
+                        result.ModelVersion = obj["Version"]?.ToString()?.Trim() ?? "";
+                        break;
+                    }
                 }
             }
             catch (Exception ex) { Logger.Debug($"Win32_ComputerSystemProduct read failed: {ex.Message}"); }
@@ -417,12 +419,16 @@ namespace XboxGamingBarHelper.Services
             try
             {
                 using var bios = new ManagementObjectSearcher("SELECT SMBIOSBIOSVersion, Version FROM Win32_BIOS");
-                foreach (ManagementObject obj in bios.Get())
+                using var biosResults = bios.Get();
+                foreach (ManagementObject obj in biosResults)
                 {
-                    result.BiosVersion = obj["SMBIOSBIOSVersion"]?.ToString()?.Trim()
-                                     ?? obj["Version"]?.ToString()?.Trim()
-                                     ?? "";
-                    break;
+                    using (obj)
+                    {
+                        result.BiosVersion = obj["SMBIOSBIOSVersion"]?.ToString()?.Trim()
+                                         ?? obj["Version"]?.ToString()?.Trim()
+                                         ?? "";
+                        break;
+                    }
                 }
             }
             catch (Exception ex) { Logger.Debug($"Win32_BIOS read failed: {ex.Message}"); }
@@ -534,7 +540,7 @@ namespace XboxGamingBarHelper.Services
             }
 
             // Expand each package's per-package XML into a full DriverEntry.
-            var semaphore = new SemaphoreSlim(4);
+            using var semaphore = new SemaphoreSlim(4);
             var expandTasks = packages.Select(async pkg =>
             {
                 await semaphore.WaitAsync();
@@ -934,19 +940,23 @@ namespace XboxGamingBarHelper.Services
             {
                 using var searcher = new ManagementObjectSearcher(
                     "SELECT DeviceName, DriverProviderName, DriverVersion, DriverDate FROM Win32_PnPSignedDriver WHERE DriverVersion IS NOT NULL");
-                foreach (ManagementObject obj in searcher.Get())
+                using var results = searcher.Get();
+                foreach (ManagementObject obj in results)
                 {
-                    string deviceName = (obj["DeviceName"]?.ToString() ?? "").Trim();
-                    string version = (obj["DriverVersion"]?.ToString() ?? "").Trim();
-                    if (string.IsNullOrWhiteSpace(deviceName) || string.IsNullOrWhiteSpace(version)) continue;
-                    drivers.Add(new InstalledDriver
+                    using (obj)
                     {
-                        DeviceName = deviceName,
-                        DriverProviderName = (obj["DriverProviderName"]?.ToString() ?? "").Trim(),
-                        DriverVersion = version,
-                        DriverDate = (obj["DriverDate"]?.ToString() ?? "").Trim(),
-                        NameTokens = TokeniseLower(deviceName + " " + (obj["DriverProviderName"]?.ToString() ?? "")),
-                    });
+                        string deviceName = (obj["DeviceName"]?.ToString() ?? "").Trim();
+                        string version = (obj["DriverVersion"]?.ToString() ?? "").Trim();
+                        if (string.IsNullOrWhiteSpace(deviceName) || string.IsNullOrWhiteSpace(version)) continue;
+                        drivers.Add(new InstalledDriver
+                        {
+                            DeviceName = deviceName,
+                            DriverProviderName = (obj["DriverProviderName"]?.ToString() ?? "").Trim(),
+                            DriverVersion = version,
+                            DriverDate = (obj["DriverDate"]?.ToString() ?? "").Trim(),
+                            NameTokens = TokeniseLower(deviceName + " " + (obj["DriverProviderName"]?.ToString() ?? "")),
+                        });
+                    }
                 }
             }
             catch (Exception ex)
@@ -1148,6 +1158,10 @@ namespace XboxGamingBarHelper.Services
             var entryTokens = TokeniseLower(entry.Name);
             if (entryTokens.Count == 0)
             {
+                entry.InstalledVersion = "";
+                entry.MatchedDeviceName = "";
+                entry.MatchedProvider = "";
+                entry.MatchScore = 0;
                 entry.UpdateStatus = DriverUpdateStatus.Unknown;
                 return;
             }
@@ -1243,6 +1257,9 @@ namespace XboxGamingBarHelper.Services
             {
                 Logger.Info($"Lenovo driver match: '{entry.Name}' catalogVer='{entry.Version}' tokens=[{string.Join(",", entryTokens)}] bestDriver={driverDesc} bestApp={appDesc} → NotInstalled (both below {MinTokensForMatch}-token threshold)");
                 entry.InstalledVersion = "";
+                entry.MatchedDeviceName = "";
+                entry.MatchedProvider = "";
+                entry.MatchScore = 0;
                 entry.UpdateStatus = DriverUpdateStatus.NotInstalled;
                 return;
             }

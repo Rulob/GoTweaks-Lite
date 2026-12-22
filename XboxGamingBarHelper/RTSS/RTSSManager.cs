@@ -165,6 +165,8 @@ namespace XboxGamingBarHelper.RTSS
         /// Parses the OSD configuration string from the widget.
         /// Format: "Position:0;Columns:3;TextSize:100;TextColor:FFFFFF;BackgroundColor:80000000;L1:FPS,Battery;L2:...;L1_Custom:tags"
         /// </summary>
+        private readonly object osdLock = new object();
+
         public void ParseOSDConfig(string configString)
         {
             if (string.IsNullOrEmpty(configString))
@@ -175,116 +177,123 @@ namespace XboxGamingBarHelper.RTSS
 
             Logger.Info($"Parsing OSD config: {configString}");
 
-            try
+            lock (osdLock)
             {
-                var parts = configString.Split(';');
-                foreach (var part in parts)
+                try
                 {
-                    if (string.IsNullOrWhiteSpace(part)) continue;
+                    // Reset optional fields that the widget omits when cleared/defaulted
+                    osdCustomTags = "";
+                    osdItemLabelColors.Clear();
 
-                    var colonIndex = part.IndexOf(':');
-                    if (colonIndex <= 0) continue;
+                    var parts = configString.Split(';');
+                    foreach (var part in parts)
+                    {
+                        if (string.IsNullOrWhiteSpace(part)) continue;
 
-                    var key = part.Substring(0, colonIndex);
-                    var value = colonIndex < part.Length - 1 ? part.Substring(colonIndex + 1) : "";
+                        var colonIndex = part.IndexOf(':');
+                        if (colonIndex <= 0) continue;
 
-                    // Layout settings
-                    if (key == "TextSize")
-                    {
-                        if (int.TryParse(value, out int size))
+                        var key = part.Substring(0, colonIndex);
+                        var value = colonIndex < part.Length - 1 ? part.Substring(colonIndex + 1) : "";
+
+                        // Layout settings
+                        if (key == "TextSize")
                         {
-                            osdTextSize = size;
-                            Logger.Debug($"OSD TextSize: {size}");
-                        }
-                    }
-                    else if (key == "TextColor")
-                    {
-                        osdTextColor = value;
-                        Logger.Debug($"OSD TextColor: {value}");
-                    }
-                    else if (key == "LabelColor")
-                    {
-                        osdLabelColor = value;
-                        Logger.Debug($"OSD LabelColor: {value}");
-                    }
-                    else if (key == "BackgroundColor")
-                    {
-                        osdBackgroundColor = value;
-                        Logger.Debug($"OSD BackgroundColor: {value}");
-                    }
-                    else if (key == "Opacity")
-                    {
-                        if (int.TryParse(value, out int opacity))
-                        {
-                            osdOpacity = Math.Max(10, Math.Min(100, opacity));
-                            Logger.Debug($"OSD Opacity: {osdOpacity}");
-                        }
-                    }
-                    else if (key == "Style")
-                    {
-                        osdModernStyle = !string.Equals(value, "Classic", StringComparison.OrdinalIgnoreCase);
-                        Logger.Debug($"OSD style: {(osdModernStyle ? "Modern" : "Classic")}");
-                    }
-                    else if (key == "FrametimeGraphPinned")
-                    {
-                        frametimeGraphPinned = value == "1" || value.ToLower() == "true";
-                        Logger.Debug($"OSD FrametimeGraphPinned: {frametimeGraphPinned}");
-                    }
-                    else if (key == "Columns")
-                    {
-                        if (int.TryParse(value, out int cols))
-                        {
-                            osdColumns = cols;
-                            Logger.Debug($"OSD columns: {cols}");
-                        }
-                    }
-                    else if (key == "Custom")
-                    {
-                        osdCustomTags = value;
-                        Logger.Debug($"OSD custom tags: {value}");
-                    }
-                    else if (key == "Order")
-                    {
-                        var orderList = value.Split(',').Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
-                        if (orderList.Count > 0)
-                        {
-                            osdItemOrder = orderList;
-                            Logger.Debug($"OSD order: {string.Join(", ", orderList)}");
-                        }
-                    }
-                    else if (key.EndsWith("_Color"))
-                    {
-                        // Item label color: CPU_Color, FPS_Color, etc.
-                        var itemId = key.Substring(0, key.Length - "_Color".Length);
-                        if (!string.IsNullOrEmpty(itemId))
-                        {
-                            osdItemLabelColors[itemId] = value;
-                            Logger.Debug($"OSD item '{itemId}' label color: {value}");
-                        }
-                    }
-                    else if (key == "Items")
-                    {
-                        var items = new HashSet<string>();
-                        if (!string.IsNullOrEmpty(value))
-                        {
-                            foreach (var item in value.Split(','))
+                            if (int.TryParse(value, out int size))
                             {
-                                if (!string.IsNullOrWhiteSpace(item))
-                                {
-                                    items.Add(item.Trim());
-                                }
+                                osdTextSize = size;
+                                Logger.Debug($"OSD TextSize: {size}");
                             }
                         }
-                        osdItemConfig = items;
-                        Logger.Debug($"OSD items: {string.Join(", ", items)}");
+                        else if (key == "TextColor")
+                        {
+                            osdTextColor = value;
+                            Logger.Debug($"OSD TextColor: {value}");
+                        }
+                        else if (key == "LabelColor")
+                        {
+                            osdLabelColor = value;
+                            Logger.Debug($"OSD LabelColor: {value}");
+                        }
+                        else if (key == "BackgroundColor")
+                        {
+                            osdBackgroundColor = value;
+                            Logger.Debug($"OSD BackgroundColor: {value}");
+                        }
+                        else if (key == "Opacity")
+                        {
+                            if (int.TryParse(value, out int opacity))
+                            {
+                                osdOpacity = Math.Max(10, Math.Min(100, opacity));
+                                Logger.Debug($"OSD Opacity: {osdOpacity}");
+                            }
+                        }
+                        else if (key == "Style")
+                        {
+                            osdModernStyle = !string.Equals(value, "Classic", StringComparison.OrdinalIgnoreCase);
+                            Logger.Debug($"OSD style: {(osdModernStyle ? "Modern" : "Classic")}");
+                        }
+                        else if (key == "FrametimeGraphPinned")
+                        {
+                            frametimeGraphPinned = value == "1" || value.ToLower() == "true";
+                            Logger.Debug($"OSD FrametimeGraphPinned: {frametimeGraphPinned}");
+                        }
+                        else if (key == "Columns")
+                        {
+                            if (int.TryParse(value, out int cols))
+                            {
+                                osdColumns = cols;
+                                Logger.Debug($"OSD columns: {cols}");
+                            }
+                        }
+                        else if (key == "Custom")
+                        {
+                            osdCustomTags = value;
+                            Logger.Debug($"OSD custom tags: {value}");
+                        }
+                        else if (key == "Order")
+                        {
+                            var orderList = value.Split(',').Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
+                            if (orderList.Count > 0)
+                            {
+                                osdItemOrder = orderList;
+                                Logger.Debug($"OSD order: {string.Join(", ", orderList)}");
+                            }
+                        }
+                        else if (key.EndsWith("_Color"))
+                        {
+                            // Item label color: CPU_Color, FPS_Color, etc.
+                            var itemId = key.Substring(0, key.Length - "_Color".Length);
+                            if (!string.IsNullOrEmpty(itemId))
+                            {
+                                osdItemLabelColors[itemId] = value;
+                                Logger.Debug($"OSD item '{itemId}' label color: {value}");
+                            }
+                        }
+                        else if (key == "Items")
+                        {
+                            var items = new HashSet<string>();
+                            if (!string.IsNullOrEmpty(value))
+                            {
+                                foreach (var item in value.Split(','))
+                                {
+                                    if (!string.IsNullOrWhiteSpace(item))
+                                    {
+                                        items.Add(item.Trim());
+                                    }
+                                }
+                            }
+                            osdItemConfig = items;
+                            Logger.Debug($"OSD items: {string.Join(", ", items)}");
+                        }
                     }
-                }
 
-                Logger.Info("OSD configuration updated successfully");
-            }
-            catch (Exception ex)
-            {
-                Logger.Error($"Error parsing OSD config: {ex.Message}");
+                    Logger.Info("OSD configuration updated successfully");
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error($"Error parsing OSD config: {ex.Message}");
+                }
             }
         }
 
@@ -425,24 +434,27 @@ namespace XboxGamingBarHelper.RTSS
         {
             Logger.Info("ResetRTSSConnection: Resetting RTSS OSD connection after hibernate resume");
 
-            // Dispose existing OSD connection
-            if (rtssOSD != null)
+            lock (osdLock)
             {
-                try
+                // Dispose existing OSD connection
+                if (rtssOSD != null)
                 {
-                    rtssOSD.Update(string.Empty); // Clear OSD content first
-                    rtssOSD.Dispose();
-                    Logger.Info("ResetRTSSConnection: Disposed stale RTSS OSD");
+                    try
+                    {
+                        rtssOSD.Update(string.Empty); // Clear OSD content first
+                        rtssOSD.Dispose();
+                        Logger.Info("ResetRTSSConnection: Disposed stale RTSS OSD");
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warn($"ResetRTSSConnection: Error disposing RTSS OSD: {ex.Message}");
+                    }
+                    rtssOSD = null;
                 }
-                catch (Exception ex)
-                {
-                    Logger.Warn($"ResetRTSSConnection: Error disposing RTSS OSD: {ex.Message}");
-                }
-                rtssOSD = null;
-            }
 
-            // Reset state so OSD will be recreated
-            rtssState = RivatunerStatisticsServerState.NotRunning;
+                // Reset state so OSD will be recreated
+                rtssState = RivatunerStatisticsServerState.NotRunning;
+            }
 
             Logger.Info("ResetRTSSConnection: RTSS connection reset complete, OSD will be recreated on next update");
         }
@@ -458,7 +470,15 @@ namespace XboxGamingBarHelper.RTSS
             if (!isRTSSInstalled)
             {
                 Logger.Debug("Rivatuner Statistics Server is not installed.");
-                rtssState = RivatunerStatisticsServerState.NotInstalled;
+                lock (osdLock)
+                {
+                    if (rtssOSD != null)
+                    {
+                        try { rtssOSD.Dispose(); } catch { }
+                        rtssOSD = null;
+                    }
+                    rtssState = RivatunerStatisticsServerState.NotInstalled;
+                }
                 rtssWasRunning = false;
                 return;
             }
@@ -514,7 +534,7 @@ namespace XboxGamingBarHelper.RTSS
                         try
                         {
                             Logger.Info("Start Rivatuner Statistics Server.");
-                            Process.Start(RTSSHelper.ExecutablePath());
+                            using var proc = Process.Start(RTSSHelper.ExecutablePath());
                         }
                         catch (Exception ex)
                         {
@@ -647,8 +667,12 @@ namespace XboxGamingBarHelper.RTSS
                 if (item == null)
                     continue;
 
-                // Apply global label color if set (not DEFAULT)
-                if (!string.IsNullOrEmpty(osdLabelColor) && osdLabelColor != "DEFAULT")
+                // Apply per-item label color if configured, otherwise global label color if set.
+                if (osdItemLabelColors.TryGetValue(itemId, out var itemLabelColor) && !string.IsNullOrEmpty(itemLabelColor) && itemLabelColor != "DEFAULT")
+                {
+                    item.SetLabelColor(itemLabelColor);
+                }
+                else if (!string.IsNullOrEmpty(osdLabelColor) && osdLabelColor != "DEFAULT")
                 {
                     item.SetLabelColor(osdLabelColor);
                 }

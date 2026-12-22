@@ -17,19 +17,7 @@ namespace Shared.Data
         protected ValueType value;
         public ValueType Value
         {
-            get { return  value; }
-            //set
-            //{
-            //    if (!EqualityComparer<ValueType>.Default.Equals(this.value, value))
-            //    {
-            //        this.value = value;
-            //        NotifyPropertyChanged();
-            //    }
-            //    else
-            //    {
-            //        Logger.Debug($"Property {GetType().Name} has same value, nothing changed.");
-            //    }
-            //}
+            get { return value; }
         }
 
         private long lastUpdatedTime;
@@ -59,12 +47,11 @@ namespace Shared.Data
         public static bool operator ==(ValueType left, GenericProperty<ValueType> right)
         {
             // Handle null cases
-            if (ReferenceEquals(left, null))
+            if (ReferenceEquals(right, null))
             {
-                return ReferenceEquals(right, null);
+                return ReferenceEquals(left, null);
             }
 
-            // If left is not null, then call its Equals method
             return right.Equals(left);
         }
 
@@ -114,12 +101,12 @@ namespace Shared.Data
         // Override GetHashCode (required when overriding Equals)
         public override int GetHashCode()
         {
-            return value.GetHashCode();
+            return value != null ? value.GetHashCode() : 0;
         }
 
         public override string ToString()
         {
-            return value.ToString();
+            return value?.ToString() ?? string.Empty;
         }
 
         public GenericProperty(ValueType inValue) : base()
@@ -201,12 +188,8 @@ namespace Shared.Data
             {
                 var currentListValue = (List<int>)(object)Value;
                 var newListValue = (List<int>)(object)newValue;
-                // Now compare 2 lists.
-                var identical = true;
-                if (currentListValue.Count != newListValue.Count)
-                {
-                    identical = false;
-                }
+                bool identical = currentListValue != null && newListValue != null
+                    && currentListValue.Count == newListValue.Count;
 
                 if (identical)
                 {
@@ -232,12 +215,8 @@ namespace Shared.Data
             {
                 var currentListValue = (List<string>)(object)Value;
                 var newListValue = (List<string>)(object)newValue;
-                // Now compare 2 lists.
-                var identical = true;
-                if (currentListValue.Count != newListValue.Count)
-                {
-                    identical = false;
-                }
+                bool identical = currentListValue != null && newListValue != null
+                    && currentListValue.Count == newListValue.Count;
 
                 if (identical)
                 {
@@ -261,7 +240,7 @@ namespace Shared.Data
 
             lastUpdatedTime = updatedTime;
             value = newValue;
-            NotifyPropertyChanged(nameof(value));
+            NotifyPropertyChanged(nameof(Value));
             return true;
         }
 
@@ -271,7 +250,7 @@ namespace Shared.Data
         /// </summary>
         protected bool SetValueSilent(ValueType newValue, long updatedTime)
         {
-            if (updatedTime < lastUpdatedTime)
+            if (!PropertyUpdateArbiter.TryResolveTimestamp(lastUpdatedTime, updatedTime, out updatedTime))
             {
                 return false;
             }
@@ -282,135 +261,104 @@ namespace Shared.Data
             return true;
         }
 
-        //public override bool TrySetValue<InValueType>(InValueType newValue, long updatedTime)
-        //{
-        //    if (updatedTime < lastUpdatedTime)
-        //    {
-        //        Logger.Warn($"Skip value {value} because it is older than current value {updatedTime} vs {lastUpdatedTime}.");
-        //        return false;
-        //    }
-
-        //    if (typeof(ValueType).IsAssignableFrom(typeof(InValueType)))
-        //    {
-        //        var newValue = (ValueType)(object)value;
-
-        //        if (EqualityComparer<ValueType>.Default.Equals(value, newValue))
-        //        {
-        //            Logger.Warn($"Skip value {newValue} because it equals to current value.");
-        //            lastUpdatedTime = updatedTime;
-        //            return false;
-        //        }
-
-        //        return true;
-        //    }
-
-        //    Logger.Error($"Can't try set value {value} of type {typeof(InValueType).Name} to property {Function}");
-        //    return false;
-        //}
-
-        //public override bool TryGetValue<OutValueType>(out OutValueType value)
-        //{
-        //    if (typeof(OutValueType) == typeof(string))
-        //    {
-        //        value = (OutValueType)(object)Value.ToString();
-        //        return true;
-        //    }
-
-        //    if (typeof(OutValueType).IsAssignableFrom(typeof(ValueType)))
-        //    {
-        //        value = (OutValueType)(object)Value;
-        //        return true;
-        //    }
-
-        //    Logger.Error($"Can't try get value of type {typeof(OutValueType).Name} from property {Function}");
-        //    value = default;
-        //    return false;
-        //}
-
-        public override bool SetValue(object newValue, long updatedTime = 0)
+        private bool TryConvertValue(object newValue, out ValueType converted)
         {
-            if (updatedTime == 0)
-            {
-                updatedTime = DateTime.Now.Ticks;
-            }
-
-            ValueType myTypeValue;
             if (TypeHelper.IsStruct<ValueType>() && newValue is string structStringValue)
             {
-                myTypeValue = XmlHelper.FromXMLString<ValueType>(structStringValue);
+                converted = XmlHelper.FromXMLString<ValueType>(structStringValue);
+                return true;
             }
-            else if (typeof(ValueType) == typeof(List<int>) && newValue is string listIntStringValue)
+            if (typeof(ValueType) == typeof(List<int>) && newValue is string listIntStringValue)
             {
-                myTypeValue = (ValueType)(object)listIntStringValue.Split(StringConstants.COMMA.ToCharArray()).Select(int.Parse).ToList();
-                Logger.Debug($"SetValue string {listIntStringValue} to list {myTypeValue}");
+                var parsed = new List<int>();
+                if (!string.IsNullOrWhiteSpace(listIntStringValue))
+                {
+                    foreach (var part in listIntStringValue.Split(StringConstants.COMMA.ToCharArray(), StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        if (int.TryParse(part.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int item))
+                            parsed.Add(item);
+                    }
+                }
+                converted = (ValueType)(object)parsed;
+                return true;
             }
-            else if (typeof(ValueType) == typeof(List<string>) && newValue is string listStringValue)
+            if (typeof(ValueType) == typeof(List<string>) && newValue is string listStringValue)
             {
-                myTypeValue = (ValueType)(object)listStringValue.Split(StringConstants.COMMA.ToCharArray()).ToList();
-                Logger.Debug($"SetValue string {listStringValue} to string list {myTypeValue}");
+                var parsed = string.IsNullOrEmpty(listStringValue)
+                    ? new List<string>()
+                    : listStringValue.Split(StringConstants.COMMA.ToCharArray()).ToList();
+                converted = (ValueType)(object)parsed;
+                return true;
             }
-            // Handle string-to-bool conversion (for pipe JSON deserialization)
-            else if (typeof(ValueType) == typeof(bool) && newValue is string boolStringValue)
+            if (typeof(ValueType) == typeof(bool) && newValue is string boolStringValue)
             {
                 if (bool.TryParse(boolStringValue, out bool parsedBool))
                 {
-                    myTypeValue = (ValueType)(object)parsedBool;
+                    converted = (ValueType)(object)parsedBool;
+                    return true;
                 }
-                else
-                {
-                    Logger.Error($"Can't parse '{boolStringValue}' as Boolean for property {Function}");
-                    return false;
-                }
+                Logger.Error($"Can't parse '{boolStringValue}' as Boolean for property {Function}");
+                converted = default;
+                return false;
             }
-            // Handle string-to-int conversion (for pipe JSON deserialization)
-            else if (typeof(ValueType) == typeof(int) && newValue is string intStringValue)
+            if (typeof(ValueType) == typeof(int) && newValue is string intStringValue)
             {
-                if (int.TryParse(intStringValue, out int parsedInt))
+                if (int.TryParse(intStringValue, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsedInt))
                 {
-                    myTypeValue = (ValueType)(object)parsedInt;
+                    converted = (ValueType)(object)parsedInt;
+                    return true;
                 }
-                else
-                {
-                    Logger.Error($"Can't parse '{intStringValue}' as Int32 for property {Function}");
-                    return false;
-                }
+                Logger.Error($"Can't parse '{intStringValue}' as Int32 for property {Function}");
+                converted = default;
+                return false;
             }
-            // Handle string-to-double conversion (for pipe JSON deserialization)
-            else if (typeof(ValueType) == typeof(double) && newValue is string doubleStringValue)
+            if (typeof(ValueType) == typeof(double) && newValue is string doubleStringValue)
             {
                 if (double.TryParse(doubleStringValue, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out double parsedDouble))
                 {
-                    myTypeValue = (ValueType)(object)parsedDouble;
+                    converted = (ValueType)(object)parsedDouble;
+                    return true;
                 }
-                else
-                {
-                    Logger.Error($"Can't parse '{doubleStringValue}' as Double for property {Function}");
-                    return false;
-                }
+                Logger.Error($"Can't parse '{doubleStringValue}' as Double for property {Function}");
+                converted = default;
+                return false;
             }
-            // Handle string-to-float conversion (for pipe JSON deserialization)
-            else if (typeof(ValueType) == typeof(float) && newValue is string floatStringValue)
+            if (typeof(ValueType) == typeof(float) && newValue is string floatStringValue)
             {
                 if (float.TryParse(floatStringValue, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out float parsedFloat))
                 {
-                    myTypeValue = (ValueType)(object)parsedFloat;
+                    converted = (ValueType)(object)parsedFloat;
+                    return true;
                 }
-                else
-                {
-                    Logger.Error($"Can't parse '{floatStringValue}' as Single for property {Function}");
-                    return false;
-                }
+                Logger.Error($"Can't parse '{floatStringValue}' as Single for property {Function}");
+                converted = default;
+                return false;
             }
-            else if (newValue is ValueType correctValueType)
+            if (newValue is ValueType correctValueType)
             {
-                myTypeValue = correctValueType;
+                converted = correctValueType;
+                return true;
             }
-            else
+            if (newValue == null && !typeof(ValueType).IsValueType)
             {
-                Logger.Error($"Can't set value {newValue} of type {newValue.GetType().Name} to property type {typeof(ValueType).Name}");
+                converted = default;
+                return true;
+            }
+
+            Logger.Error($"Can't convert value {newValue} of type {newValue?.GetType().Name ?? "null"} to property type {typeof(ValueType).Name}");
+            converted = default;
+            return false;
+        }
+
+        public override bool SetValue(object newValue, long updatedTime = 0)
+        {
+            if (!TryConvertValue(newValue, out ValueType myTypeValue))
+            {
                 return false;
             }
 
+            // Preserve updatedTime == 0 so PropertyUpdateArbiter.TryResolveTimestamp in
+            // SetValue(ValueType, long) can enforce Issue #79 zero-timestamp rejection.
             return SetValue(myTypeValue, updatedTime);
         }
 
@@ -444,37 +392,14 @@ namespace Shared.Data
         /// </summary>
         public override bool SetValueSilent(object newValue, long updatedTime)
         {
-            if (updatedTime == 0)
+            if (!PropertyUpdateArbiter.TryResolveTimestamp(lastUpdatedTime, updatedTime, out updatedTime))
             {
-                updatedTime = DateTime.Now.Ticks;
-            }
-
-            if (updatedTime < lastUpdatedTime)
-            {
-                Logger.Debug($"Skip silent set value {newValue} of {Function} because it is older than current value {updatedTime} vs {lastUpdatedTime}.");
+                Logger.Debug($"Skip silent set value {newValue} of {Function}: rejected by timestamp arbiter (last={lastUpdatedTime}).");
                 return false;
             }
 
-            ValueType myTypeValue;
-            if (TypeHelper.IsStruct<ValueType>() && newValue is string structStringValue)
+            if (!TryConvertValue(newValue, out ValueType myTypeValue))
             {
-                myTypeValue = XmlHelper.FromXMLString<ValueType>(structStringValue);
-            }
-            else if (typeof(ValueType) == typeof(List<int>) && newValue is string listIntStringValue)
-            {
-                myTypeValue = (ValueType)(object)listIntStringValue.Split(StringConstants.COMMA.ToCharArray()).Select(int.Parse).ToList();
-            }
-            else if (typeof(ValueType) == typeof(List<string>) && newValue is string listStringValue)
-            {
-                myTypeValue = (ValueType)(object)listStringValue.Split(StringConstants.COMMA.ToCharArray()).ToList();
-            }
-            else if (newValue is ValueType correctValueType)
-            {
-                myTypeValue = correctValueType;
-            }
-            else
-            {
-                Logger.Error($"Can't silent set value {newValue} of type {newValue.GetType().Name} to property type {typeof(ValueType).Name}");
                 return false;
             }
 
@@ -503,7 +428,7 @@ namespace Shared.Data
                 Logger.Info($"Force sending {Function} value to remote (equality unchanged but value updated)");
             }
 
-            NotifyPropertyChanged(nameof(value));
+            NotifyPropertyChanged(nameof(Value));
             return true;
         }
     }

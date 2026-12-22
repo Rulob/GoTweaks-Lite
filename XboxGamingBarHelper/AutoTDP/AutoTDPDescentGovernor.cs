@@ -134,8 +134,10 @@ namespace XboxGamingBarHelper.AutoTDP
             {
                 if (sinceChange < AboveStepSeconds) return current;
                 // FPS falls less than power does, so a linear estimate stays on the safe side.
+                // Cap at current - 1 so low wattages (e.g. 8W at 68/60 FPS -> Ceiling(7.06)=8)
+                // still step down instead of stalling indefinitely.
                 int estimate = (int)Math.Ceiling(current * target / fps);
-                next = Math.Max(estimate, current - AboveMaxStep);
+                next = Math.Min(current - 1, Math.Max(estimate, current - AboveMaxStep));
             }
             else
             {
@@ -177,8 +179,12 @@ namespace XboxGamingBarHelper.AutoTDP
             if (Blamed(now))
             {
                 to = Math.Max(to, beforeDecrease);
-                // Failing again soon after the last floor ran out: hold it for longer this time.
-                bool again = floorSeconds > 0 && (now - floorUntil).TotalSeconds < floorSeconds;
+                // Failing again at the same (or lower) wattage soon after the last floor ran out:
+                // hold it for longer this time. Don't double for a first-time dip at a different
+                // higher wattage while an older lower floor hasn't expired yet.
+                double sinceFloorExpired = (now - floorUntil).TotalSeconds;
+                bool sameOrLowerFloor = floor > 0 && beforeDecrease <= floor;
+                bool again = sameOrLowerFloor && floorSeconds > 0 && sinceFloorExpired >= 0 && sinceFloorExpired < floorSeconds;
                 floorSeconds = again ? Math.Min(MaxFloorSeconds, floorSeconds * 2) : FirstFloorSeconds;
                 floor = beforeDecrease;
                 floorUntil = now.AddSeconds(floorSeconds);

@@ -132,24 +132,24 @@ namespace XboxGamingBarHelper
 
             try
             {
-                if (legionManager != null && (sender == legionManager.LegionCustomTDPSlow
-                    || sender == legionManager.LegionCustomTDPFast || sender == legionManager.LegionCustomTDPPeak))
+                if (legionManager != null && (ReferenceEquals(sender, legionManager.LegionCustomTDPSlow)
+                    || ReferenceEquals(sender, legionManager.LegionCustomTDPFast) || ReferenceEquals(sender, legionManager.LegionCustomTDPPeak)))
                 {
                     // AutoTDP owns the wattage while it runs; its limits are not the profile's.
                     if (performanceManager?.IsAutoTDPActive == true) return;
-                    if (sender == legionManager.LegionCustomTDPSlow) profile.TDP = legionManager.LegionCustomTDPSlow.Value;
-                    else if (sender == legionManager.LegionCustomTDPFast) profile.TDPFast = legionManager.LegionCustomTDPFast.Value;
+                    if (ReferenceEquals(sender, legionManager.LegionCustomTDPSlow)) profile.TDP = legionManager.LegionCustomTDPSlow.Value;
+                    else if (ReferenceEquals(sender, legionManager.LegionCustomTDPFast)) profile.TDPFast = legionManager.LegionCustomTDPFast.Value;
                     else profile.TDPPeak = legionManager.LegionCustomTDPPeak.Value;
                 }
-                else if (sender == rtssManager?.FPSLimit)
+                else if (ReferenceEquals(sender, rtssManager?.FPSLimit))
                 {
                     profile.FPSLimit = Math.Max(0, rtssManager.FPSLimit.Value);
                 }
-                else if (sender == powerManager?.OSPowerMode)
+                else if (ReferenceEquals(sender, powerManager?.OSPowerMode))
                 {
                     profile.OSPowerMode = powerManager.OSPowerMode.Value;
                 }
-                else if (sender == onScreenDisplay)
+                else if (ReferenceEquals(sender, onScreenDisplay))
                 {
                     profile.OverlayLevel = onScreenDisplay.Value > 0 ? 1 : 0;
                 }
@@ -166,12 +166,16 @@ namespace XboxGamingBarHelper
         }
 
         /// <summary>
-        /// CurrentProfile holds its own copy of the profile; when it is the Global profile, keep
-        /// the GlobalProfile field on the same values so RestoreGlobalProfileSettings reads them.
+        /// CurrentProfile holds its own copy of the profile; when it is the Global or eGPU Global
+        /// profile, keep the matching field on the same values so restores read the latest edits.
         /// </summary>
         private static void KeepGlobalProfileInSync()
         {
-            if (profileManager.CurrentProfile.IsGlobalProfile)
+            if (profileManager.CurrentProfile.IsEgpuGlobalProfile)
+            {
+                profileManager.EgpuGlobalProfile = profileManager.CurrentProfile.Value;
+            }
+            else if (profileManager.CurrentProfile.IsGlobalProfile)
             {
                 profileManager.GlobalProfile = profileManager.CurrentProfile.Value;
             }
@@ -180,12 +184,13 @@ namespace XboxGamingBarHelper
         // ---- Profiles tab --------------------------------------------------------------------
 
         /// <summary>
-        /// The Profiles tab's data: the active profile, whether a per-game profile is in use, and
-        /// every profile's saved settings. Sent as JSON for the "ProfileList" request.
+        /// The Profiles tab's data: the active profile, whether a per-game profile is in use,
+        /// eGPU override state, and every profile's saved settings. Sent as JSON for "ProfileList".
         /// </summary>
         private static string BuildProfileListJson()
         {
             profileManager.RefreshGlobalProfile();
+            profileManager.RefreshEgpuGlobalProfile();
             var current = profileManager.CurrentProfile.Value;
 
             // Snapshot under the cache lock: a profile save on another thread updates the cache.
@@ -196,33 +201,39 @@ namespace XboxGamingBarHelper
             }
 
             var list = new List<Dictionary<string, object>>();
-            list.Add(DescribeProfile(current.IsGlobalProfile ? current : profileManager.GlobalProfile, true));
+            list.Add(DescribeProfile(current.IsGlobalProfile ? current : profileManager.GlobalProfile, isGlobal: true, isEgpu: false));
+            list.Add(DescribeProfile(current.IsEgpuGlobalProfile ? current : profileManager.EgpuGlobalProfile, isGlobal: true, isEgpu: true));
             foreach (var cachedProfile in cached)
             {
                 var p = cachedProfile;
-                if (p.IsGlobalProfile) continue;
+                if (p.IsAnyGlobalProfile) continue;
                 // The live copy is newer than the cache's when it is the active profile.
-                if (!current.IsGlobalProfile && current.GameId.Equals(p.GameId)) p = current;
-                list.Add(DescribeProfile(p, false));
+                if (!current.IsAnyGlobalProfile && current.GameId.Equals(p.GameId)) p = current;
+                list.Add(DescribeProfile(p, isGlobal: false, isEgpu: false));
             }
 
             var result = new Dictionary<string, object>
             {
-                { "current", current.IsGlobalProfile ? "" : current.GameId.Name ?? "" },
+                { "current", current.IsEgpuGlobalProfile ? "eGPU Global" : (current.IsGlobalProfile ? "" : current.GameId.Name ?? "") },
                 { "perGame", profileManager.PerGameProfile.Value },
                 { "runningGame", systemManager?.RunningGame?.Value.IsValid() == true ? systemManager.RunningGame.Value.GameId.Name ?? "" : "" },
+                { "egpuConnected", profileManager.EgpuConnected.Value },
+                { "egpuName", profileManager.EgpuName.Value ?? "" },
+                { "egpuEnabled", profileManager.EgpuProfileEnabled.Value },
+                { "egpuOverrideActive", profileManager.IsEgpuOverrideActive },
                 { "profiles", list },
             };
             return System.Text.Json.JsonSerializer.Serialize(result);
         }
 
-        private static Dictionary<string, object> DescribeProfile(GameProfile p, bool isGlobal)
+        private static Dictionary<string, object> DescribeProfile(GameProfile p, bool isGlobal, bool isEgpu = false)
         {
             return new Dictionary<string, object>
             {
-                { "name", isGlobal ? "Global" : p.GameId.Name ?? "" },
+                { "name", isEgpu ? "eGPU Global" : (isGlobal ? "Global" : p.GameId.Name ?? "") },
                 { "path", isGlobal ? "" : p.GameId.Path ?? "" },
                 { "global", isGlobal },
+                { "egpu", isEgpu },
                 { "use", isGlobal || p.Use },
                 { "mode", p.LegionPerformanceMode ?? 0 },
                 { "tdp", p.TDP },

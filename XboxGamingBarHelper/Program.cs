@@ -120,7 +120,7 @@ namespace XboxGamingBarHelper
         /// Prevents race conditions during rapid game switches.
         /// Also used by TDPBoostProperties to skip redundant TDP re-apply during profile application.
         /// </summary>
-        internal static bool isApplyingProfile = false;
+        internal static volatile bool isApplyingProfile = false;
 
         /// <summary>
         /// Timestamp when the last profile switch completed.
@@ -497,7 +497,7 @@ namespace XboxGamingBarHelper
             }
             finally
             {
-                DisposeTrayIndicator();
+                Shutdown();
                 // Intentionally NOT releasing/disposing singleInstanceMutex here.
                 // The kernel releases named mutexes automatically on process exit.
                 // Releasing in finally caused a duplicate-helper race: a slow shutdown
@@ -632,12 +632,16 @@ namespace XboxGamingBarHelper
             }
         }
 
+        private static int _shutdownDone;
+
         /// <summary>
-        /// Cleanup when service is stopping.
-        /// Called by GoTweaksService.OnStop().
+        /// Cleanup when helper or service is stopping (idempotent).
         /// </summary>
         public static void Shutdown()
         {
+            if (System.Threading.Interlocked.Exchange(ref _shutdownDone, 1) != 0)
+                return;
+
             Logger.Info("Shutdown called");
             _isShuttingDown = true;
             DisposeTrayIndicator();
@@ -648,6 +652,10 @@ namespace XboxGamingBarHelper
 
             try
             {
+                try { pipeServer?.Dispose(); pipeServer = null; } catch (Exception ex) { Logger.Warn($"Error disposing pipe server: {ex.Message}"); }
+                try { controllerHotkeyMonitor?.Dispose(); controllerHotkeyMonitor = null; } catch (Exception ex) { Logger.Warn($"Error disposing controller hotkey monitor: {ex.Message}"); }
+                try { screenSaverTimer?.Dispose(); screenSaverTimer = null; } catch (Exception ex) { Logger.Warn($"Error disposing screen saver timer: {ex.Message}"); }
+
                 // Dispose managers
                 if (Managers != null)
                 {
@@ -1009,7 +1017,7 @@ namespace XboxGamingBarHelper
             {
                 Task.Run(() => { tempRtssMgr = new RTSSManager(performanceManager); }),
                 Task.Run(() => { tempSystemMgr = new SystemManager(profileManager.GameProfiles); }),
-                Task.Run(() => { tempPowerMgr = new PowerManager(performanceManager.RyzenAdjHandle); })
+                Task.Run(() => { tempPowerMgr = new PowerManager(); })
             };
             Task.WaitAll(wave2Tasks);
             LogManager.Flush();
@@ -1167,6 +1175,9 @@ namespace XboxGamingBarHelper
                 autoTDPManager.IdleMode,
                 profileManager.PerGameProfile,
                 profileManager.DeleteGameProfile,
+                profileManager.EgpuConnected,
+                profileManager.EgpuProfileEnabled,
+                profileManager.EgpuName,
                 powerManager.CPUBoost,
                 powerManager.CPUEPP,
                 powerManager.MaxCPUState,
@@ -1312,6 +1323,8 @@ namespace XboxGamingBarHelper
             //powerManager.GPUClockMin.PropertyChanged += GPUClock_PropertyChanged;
             //powerManager.GPUClockMax.PropertyChanged += GPUClock_PropertyChanged;
             profileManager.CurrentProfile.PropertyChanged += CurrentProfile_PropertyChanged;
+            profileManager.EgpuConnected.PropertyChanged += OnEgpuOverrideStateChanged;
+            profileManager.EgpuProfileEnabled.PropertyChanged += OnEgpuOverrideStateChanged;
             SubscribeProfileSettingSaves(); // TDP limits, FPS limit, Windows power mode, overlay (1.9.7a)
 
             // Subscribe to Legion controller property changes to save to profile
@@ -1522,21 +1535,35 @@ namespace XboxGamingBarHelper
             // Load and apply Legion scroll wheel remap settings from LocalSettings
             LoadLegionScrollRemapSettings();
 
-            // Restore all global profile settings (TDP, AutoTDP, CPUBoost, EPP, Legion mode, etc.)
-            // on startup so saved values are applied to hardware after device restart.
+            // Probe for a connected eGPU synchronously before startup profile restoration so
+            // booting while docked immediately applies the eGPU Global Profile.
+            profileManager?.ProbeEgpuNow();
+
+            // Restore the active global profile (eGPU Global when docked with override enabled,
+            // otherwise undocked Global) on startup so saved values are applied after restart.
             if (profileManager?.CurrentProfile != null)
             {
-                Logger.Info($"Restoring global profile settings on startup: {profileManager.CurrentProfile.GameId.Name}");
-                isApplyingProfile = true;
-                try
+                Logger.Info($"Restoring startup global profile settings (eGPU override={profileManager.IsEgpuOverrideActive})");
+                lock (profileApplicationLock)
                 {
-                    RestoreGlobalProfileSettings();
-                    // Controller settings are device-wide: applied once here, not per profile.
-                    if (legionManager != null) ApplyLegionControllerSettingsFromProfile();
-                }
-                finally
-                {
-                    isApplyingProfile = false;
+                    isApplyingProfile = true;
+                    try
+                    {
+                        if (profileManager.IsEgpuOverrideActive)
+                        {
+                            RestoreEgpuGlobalProfileSettings();
+                        }
+                        else
+                        {
+                            RestoreGlobalProfileSettings();
+                        }
+                        // Controller settings are device-wide: applied once here, not per profile.
+                        if (legionManager != null) ApplyLegionControllerSettingsFromProfile();
+                    }
+                    finally
+                    {
+                        isApplyingProfile = false;
+                    }
                 }
             }
 
@@ -1622,67 +1649,6 @@ namespace XboxGamingBarHelper
             DeleteHeartbeatFile();
 
             Logger.Info("Main loop exited");
-        }
-
-        /// <summary>
-        /// Disposes all managers to free resources
-        /// </summary>
-        private static void DisposeManagers()
-        {
-            Logger.Info("Disposing all managers...");
-            if (Managers != null)
-            {
-                // Create a copy of the list to avoid "collection was modified" exception
-                var managersCopy = Managers.ToList();
-                Managers.Clear();
-                Managers = null;
-
-                foreach (var manager in managersCopy)
-                {
-                    try
-                    {
-                        manager?.Dispose();
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.Error($"Error disposing manager: {ex.Message}");
-                    }
-                }
-            }
-
-            // Dispose hotkey manager
-            try
-            {
-                hotkeyManager?.Dispose();
-                hotkeyManager = null;
-            }
-            catch (Exception ex)
-            {
-                Logger.Error($"Error disposing hotkey manager: {ex.Message}");
-            }
-
-            // Dispose Legion button monitor
-            try
-            {
-                DisposeLegionButtonMonitor();
-            }
-            catch (Exception ex)
-            {
-                Logger.Error($"Error disposing Legion button monitor: {ex.Message}");
-            }
-
-            // Clear references
-            performanceManager = null;
-            rtssManager = null;
-            profileManager = null;
-            systemManager = null;
-            powerManager = null;
-            amdManager = null;
-            losslessScalingManager = null;
-            settingsManager = null;
-            legionManager = null;
-
-            Logger.Info("All managers disposed.");
         }
     }
 }

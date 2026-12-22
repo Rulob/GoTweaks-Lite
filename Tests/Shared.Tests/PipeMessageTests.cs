@@ -90,5 +90,58 @@ namespace Shared.Tests
             var json = new PipeMessage { Command = Command.Get, Function = Function.TDP }.ToJson();
             Assert.DoesNotContain("\"Content\"", json);
         }
+
+        [Fact]
+        public void FromJson_NestedJsonString_DoesNotPolluteTopLevelContent()
+        {
+            var msg = new PipeMessage { RequestId = 42, Command = Command.Response, Function = Function.None };
+            msg.Extra["BatchData"] = "{\"1\":{\"Content\":25,\"UpdatedTime\":123}}";
+
+            var parsed = PipeMessage.FromJson(msg.ToJson());
+
+            Assert.Equal(42, parsed.RequestId);
+            Assert.Null(parsed.Content);
+            Assert.DoesNotContain("RequestId", parsed.Extra.Keys);
+            Assert.Equal("{\"1\":{\"Content\":25,\"UpdatedTime\":123}}", parsed.Extra["BatchData"]);
+        }
+
+        [Fact]
+        public void RoundTrip_InvariantCultureFloats_UnderCommaDecimalLocale()
+        {
+            var prev = System.Globalization.CultureInfo.CurrentCulture;
+            try
+            {
+                System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("de-DE");
+                var msg = new PipeMessage { RequestId = 3, Command = Command.Set, Function = Function.TDP };
+                msg.Extra["Ratio"] = 12.75;
+
+                string json = msg.ToJson();
+                Assert.Contains("12.75", json);
+                Assert.DoesNotContain("12,75", json);
+
+                var parsed = PipeMessage.FromJson(json);
+                Assert.Equal(12.75, System.Convert.ToDouble(parsed.Extra["Ratio"]));
+            }
+            finally
+            {
+                System.Globalization.CultureInfo.CurrentCulture = prev;
+            }
+        }
+
+        [Fact]
+        public void RoundTrip_UnicodeAndControlEscapes()
+        {
+            var msg = new PipeMessage
+            {
+                RequestId = 9,
+                Command = Command.Set,
+                Function = Function.OSDConfig,
+                Content = "55\u00b0C\b\f\t/path\u0001",
+            };
+
+            var parsed = PipeMessage.FromJson(msg.ToJson());
+
+            Assert.Equal("55\u00b0C\b\f\t/path\u0001", parsed.Content);
+        }
     }
 }

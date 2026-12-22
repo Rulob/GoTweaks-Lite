@@ -467,7 +467,16 @@ namespace XboxGamingBar
                     {
                         { "InstallGoTweaksUpdate", _goTweaksDownloadUrl },
                     };
-                    var response = await App.SendMessageAsync(request);
+                    var response = await App.SendMessageAsync(request, timeoutMs: 180000);
+
+                    if (response == null)
+                    {
+                        UpdateStatusText.Foreground = new SolidColorBrush(Windows.UI.Colors.Orange);
+                        UpdateStatusText.Text = "Timed out waiting for helper to download update.";
+                        UpdateButton.Content = "Update";
+                        UpdateButton.IsEnabled = true;
+                        return;
+                    }
 
                     string message = "Installing update — the widget will reload when finished.";
                     if (response != null

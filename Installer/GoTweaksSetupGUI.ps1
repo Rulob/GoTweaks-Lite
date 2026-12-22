@@ -139,20 +139,20 @@ try {
 # --- 2. Close anything holding the old package open ----------------------
 Set-Status "Closing Game Bar / GoTweaks helper if running..."
 try { schtasks.exe /End /TN "GoTweaks\GoTweaksHelper" 2>&1 | Out-Null } catch {}
-Get-Process XboxGamingBarHelper, GameBar, GameBarFTServer, GameBarPresenceWriter `
+Get-Process XboxGamingBar, XboxGamingBarHelper, GameBar, GameBarFTServer, GameBarPresenceWriter `
     -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 3
 
 # --- 3. Install / update the package --------------------------------------
 Set-Status "Installing GoTweaks Lite..."
-function Install-Bundle { Add-AppxPackage -Path $BundlePath -ForceUpdateFromAnyVersion -ErrorAction Stop }
+function Install-Bundle { Add-AppxPackage -Path $BundlePath -ForceApplicationShutdown -ForceUpdateFromAnyVersion -ErrorAction Stop }
 
 try {
     Install-Bundle
 } catch {
     if ("$_" -match '0x80073D02') {
         Set-Status "Package is in use - closing blockers again and retrying..."
-        Get-Process XboxGamingBarHelper, GameBar, GameBarFTServer, GameBarPresenceWriter `
+        Get-Process XboxGamingBar, XboxGamingBarHelper, GameBar, GameBarFTServer, GameBarPresenceWriter `
             -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 5
         try { Install-Bundle }

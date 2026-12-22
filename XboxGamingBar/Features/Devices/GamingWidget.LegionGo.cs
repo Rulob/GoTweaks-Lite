@@ -826,9 +826,11 @@ namespace XboxGamingBar
                 // ValueSet can't nest arrays across the pipe contract — join
                 // with newlines, helper splits on \n.
                 request.Add("BatchInstallDrivers", string.Join("\n", urls));
-                var response = await App.SendMessageAsync(request);
+                var response = await App.SendMessageAsync(request, timeoutMs: 180000);
 
-                string message = "Done.";
+                string message = response == null
+                    ? "Timed out waiting for helper to download/launch drivers."
+                    : "Done.";
                 if (response != null && response.TryGetValue("DriverBatchInstallResult", out var payloadObj) && payloadObj is string payload)
                 {
                     try
@@ -929,8 +931,10 @@ namespace XboxGamingBar
 
                 var request = new Windows.Foundation.Collections.ValueSet();
                 request.Add("InstallDriverUpdate", url);
-                var response = await App.SendMessageAsync(request);
-                string message = "Install started.";
+                var response = await App.SendMessageAsync(request, timeoutMs: 180000);
+                string message = response == null
+                    ? "Timed out waiting for helper to download/launch driver."
+                    : "Install started.";
                 if (response != null && response.TryGetValue("DriverInstallResult", out var payloadObj) && payloadObj is string payload)
                 {
                     try
@@ -1027,16 +1031,14 @@ namespace XboxGamingBar
             return new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, r, g, b));
         }
 
-        private static readonly Windows.UI.Xaml.Media.SolidColorBrush _driverStatusTextBlack =
-            new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x00, 0x00, 0x00));
-        private static readonly Windows.UI.Xaml.Media.SolidColorBrush _driverStatusTextWhite =
-            new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
-
         private static Windows.UI.Xaml.Media.Brush StatusTextColorFor(int code)
         {
             // The up-to-date green (#6CCB5F) is light enough that white text loses
             // contrast — black reads clearly on it. The orange/gray chips stay white.
-            return code == 1 ? _driverStatusTextBlack : _driverStatusTextWhite;
+            // Created per call on the active CoreWindow UI thread (static brushes throw RPC_E_WRONG_THREAD).
+            return code == 1
+                ? new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x00, 0x00, 0x00))
+                : new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
         }
 
         private void SetControllerBatterySectionVisibility(bool visible)
@@ -1159,8 +1161,8 @@ namespace XboxGamingBar
                     int brightness = (int)LegionBrightnessSlider.Value;
                     LegionBrightnessValue.Text = $"{brightness}%";
                 }
-                // Save to controller profile
-                ControllerSettingChanged(sender, null);
+                // Save to controller profile (debounced)
+                ControllerSliderSettingChanged(sender, null);
             }
             catch (Exception ex)
             {
@@ -1181,8 +1183,8 @@ namespace XboxGamingBar
                     LegionSpeedValue.Text = $"{speed}%";
                 }
 
-                // Save to controller profile (ControllerSettingChanged checks for loading state)
-                ControllerSettingChanged(sender, null);
+                // Save to controller profile (debounced)
+                ControllerSliderSettingChanged(sender, null);
             }
             catch (Exception ex)
             {

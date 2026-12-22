@@ -36,12 +36,6 @@
 
         public static bool operator ==(RunningGame g1, RunningGame g2)
         {
-            if (ReferenceEquals(g1, g2))
-                return true;
-
-            if (ReferenceEquals(g1, null) || ReferenceEquals(g2, null))
-                return false;
-
             return g1.GameId == g2.GameId && g1.IsForeground == g2.IsForeground;
         }
 
