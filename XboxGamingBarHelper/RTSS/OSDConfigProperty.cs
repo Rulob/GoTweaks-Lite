@@ -14,7 +14,7 @@ namespace XboxGamingBarHelper.RTSS
         {
         }
 
-        public override bool SetValue(object newValue, long updatedTime = 0)
+        public override bool SetValue(object newValue, long updatedTime)
         {
             string previous = Value;
             var result = base.SetValue(newValue, updatedTime);

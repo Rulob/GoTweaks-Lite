@@ -34,7 +34,7 @@ namespace XboxGamingBar.Data
         /// When BatchGet returns empty "{}", we preserve the current valid game.
         /// But when the helper sends a game-close notification (SuppressRemoteSync=false), we must accept it.
         /// </summary>
-        public override bool SetValue(object newValue, long updatedTime = 0)
+        public override bool SetValue(object newValue, long updatedTime)
         {
             // Only reject invalid updates during BatchGet sync (SuppressRemoteSync=true)
             // When game actually closes, the helper sends an update with SuppressRemoteSync=false

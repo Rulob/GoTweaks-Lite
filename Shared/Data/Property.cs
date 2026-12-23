@@ -64,6 +64,13 @@ namespace Shared.Data
             }
         }
 
+        /// <summary>
+        /// Sets the property locally with a fresh current timestamp.
+        /// Use the two-argument overload when applying a remote/IPC update whose timestamp
+        /// must be preserved for staleness and zero-timestamp arbitration (issue #79).
+        /// </summary>
+        public bool SetValue(object newValue) => SetValue(newValue, System.DateTime.Now.Ticks);
+
         public abstract bool SetValue(object newValue, long updatedTime);
 
         public abstract bool SetValueSilent(object newValue, long updatedTime);

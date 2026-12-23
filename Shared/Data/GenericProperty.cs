@@ -263,6 +263,16 @@ namespace Shared.Data
 
         private bool TryConvertValue(object newValue, out ValueType converted)
         {
+            if (newValue is ValueType correctValueType)
+            {
+                converted = correctValueType;
+                return true;
+            }
+            if (newValue == null && !typeof(ValueType).IsValueType)
+            {
+                converted = default;
+                return true;
+            }
             if (TypeHelper.IsStruct<ValueType>() && newValue is string structStringValue)
             {
                 converted = XmlHelper.FromXMLString<ValueType>(structStringValue);
@@ -334,31 +344,21 @@ namespace Shared.Data
                 converted = default;
                 return false;
             }
-            if (newValue is ValueType correctValueType)
-            {
-                converted = correctValueType;
-                return true;
-            }
-            if (newValue == null && !typeof(ValueType).IsValueType)
-            {
-                converted = default;
-                return true;
-            }
-
             Logger.Error($"Can't convert value {newValue} of type {newValue?.GetType().Name ?? "null"} to property type {typeof(ValueType).Name}");
             converted = default;
             return false;
         }
 
-        public override bool SetValue(object newValue, long updatedTime = 0)
+        public override bool SetValue(object newValue, long updatedTime)
         {
             if (!TryConvertValue(newValue, out ValueType myTypeValue))
             {
                 return false;
             }
 
-            // Preserve updatedTime == 0 so PropertyUpdateArbiter.TryResolveTimestamp in
-            // SetValue(ValueType, long) can enforce Issue #79 zero-timestamp rejection.
+            // Preserve explicit updatedTime (including 0 from remote BatchGet snapshots) so
+            // PropertyUpdateArbiter.TryResolveTimestamp can enforce Issue #79 zero-timestamp rejection.
+            // Local callers without a timestamp use Property.SetValue(object), which stamps Now.Ticks.
             return SetValue(myTypeValue, updatedTime);
         }
 

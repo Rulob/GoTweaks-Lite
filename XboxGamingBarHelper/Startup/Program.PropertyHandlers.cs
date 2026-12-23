@@ -75,8 +75,13 @@ namespace XboxGamingBarHelper
             // immediately re-trigger on stale pre-sleep idle timestamps.
             ResetHibernateTimeoutAfterResume();
 
-            // Re-apply current profile settings (TDP, CPU boost, EPP, CPU state)
-            CurrentProfile_PropertyChanged(sender, null);
+            // Re-check eGPU state immediately on wake in case the device was docked/undocked while asleep.
+            // If connection state changed, OnEgpuOverrideStateChanged already applied the right profile.
+            if (profileManager == null || !profileManager.RefreshEgpuAfterResume())
+            {
+                // Re-apply current profile settings (TDP, CPU boost, EPP, CPU state)
+                CurrentProfile_PropertyChanged(sender, null);
+            }
         }
 
         // GPU Clock - DISABLED: Not supported by RyzenAdj on this hardware (returns error -1)

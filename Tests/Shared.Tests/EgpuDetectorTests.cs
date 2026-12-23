@@ -81,6 +81,44 @@ namespace Shared.Tests
         }
 
         [Fact]
+        public void MobileAmdRxEgpuWithDisabledIgpu_IsDetected()
+        {
+            var disabledIgpu = new GpuAdapterInfo(
+                LegionGo2Igpu.Name,
+                LegionGo2Igpu.PnpDeviceId,
+                LegionGo2Igpu.Compatibility,
+                22);
+            var rxMobile = new GpuAdapterInfo(
+                "AMD Radeon RX 7600M XT",
+                @"PCI\VEN_1002&DEV_7480&SUBSYS_00001002&REV_C0\6&999999&0&0000",
+                "Advanced Micro Devices, Inc.",
+                0);
+
+            var (connected, name) = EgpuDetector.ClassifyAdapters(new[] { disabledIgpu, rxMobile });
+            Assert.True(connected);
+            Assert.Equal("AMD Radeon RX 7600M XT", name);
+        }
+
+        [Fact]
+        public void LegionGo2WithRtx4070SuperOverThunderbolt_IsDetected()
+        {
+            var rtx4070Super = new GpuAdapterInfo(
+                "NVIDIA GeForce RTX 4070 SUPER",
+                @"PCI\VEN_10DE&DEV_2783&SUBSYS_1423196E&REV_A1\6&1EFEE8DA&0&00080009",
+                "NVIDIA",
+                0);
+            var igpu = new GpuAdapterInfo(
+                "AMD Radeon(TM) 890M Graphics",
+                @"PCI\VEN_1002&DEV_150E&SUBSYS_381C17AA&REV_C5\4&85C8329&0&0041",
+                "Advanced Micro Devices, Inc.",
+                0);
+
+            var (connected, name) = EgpuDetector.ClassifyAdapters(new[] { rtx4070Super, igpu });
+            Assert.True(connected);
+            Assert.Equal("NVIDIA GeForce RTX 4070 SUPER", name);
+        }
+
+        [Fact]
         public void UnpluggedOrDisabledEgpu_AndVirtualAdapters_AreIgnored()
         {
             var unpluggedNvidia = new GpuAdapterInfo(

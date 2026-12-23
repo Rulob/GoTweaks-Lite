@@ -30,7 +30,7 @@ namespace XboxGamingBar.Data
             }
         }
 
-        public override bool SetValue(object newValue, long updatedTime = 0)
+        public override bool SetValue(object newValue, long updatedTime)
         {
             if (SuppressRemoteSync)
             {

@@ -26,7 +26,7 @@ namespace XboxGamingBarHelper.Performance
             base.SetValue(tdp, futureTimestamp);
         }
 
-        public override bool SetValue(object newValue, long updatedTime = 0)
+        public override bool SetValue(object newValue, long updatedTime)
         {
             // Ignore widget messages with timestamps older than our last profile-applied timestamp
             // This prevents stale widget messages from overwriting profile TDP

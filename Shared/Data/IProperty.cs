@@ -14,6 +14,8 @@ namespace Shared.Data
 
         //bool TryGetValue<ValueType>(out ValueType value);
 
+        bool SetValue(object newValue);
+
         bool SetValue(object newValue, long updatedTime);
 
         object GetValue();

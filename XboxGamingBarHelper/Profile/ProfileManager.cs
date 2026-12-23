@@ -250,6 +250,39 @@ namespace XboxGamingBarHelper.Profile
             egpuConnected.SetValueSilent(connected);
         }
 
+        /// <summary>
+        /// Runs an immediate eGPU probe (e.g., on wake from sleep/hibernate) and updates the
+        /// eGPU properties right away without disconnect debounce. Returns true if connection
+        /// state changed (so callers know OnEgpuOverrideStateChanged already re-applied profiles).
+        /// </summary>
+        public bool RefreshEgpuAfterResume()
+        {
+            var (connected, name) = Systems.EgpuDetector.Probe();
+            egpuDisconnectMisses = 0;
+            bool wasConnected = egpuConnected.Value;
+            if (connected)
+            {
+                if (!string.Equals(egpuName.Value, name, StringComparison.Ordinal))
+                {
+                    egpuName.SetValue(name);
+                }
+                if (!wasConnected)
+                {
+                    Logger.Info($"eGPU detected on resume: '{name}'");
+                    egpuConnected.SetValue(true);
+                    return true;
+                }
+            }
+            else if (wasConnected)
+            {
+                Logger.Info("eGPU no longer present on resume");
+                egpuName.SetValue(string.Empty);
+                egpuConnected.SetValue(false);
+                return true;
+            }
+            return false;
+        }
+
         public override void Update()
         {
             base.Update();

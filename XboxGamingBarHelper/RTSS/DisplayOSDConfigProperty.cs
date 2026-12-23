@@ -18,7 +18,7 @@ namespace XboxGamingBarHelper.RTSS
             setAdaptiveBrightness = adaptiveBrightnessCallback;
         }
 
-        public override bool SetValue(object newValue, long updatedTime = 0)
+        public override bool SetValue(object newValue, long updatedTime)
         {
             var result = base.SetValue(newValue, updatedTime);
             if (result && manager != null && newValue is string configString)
