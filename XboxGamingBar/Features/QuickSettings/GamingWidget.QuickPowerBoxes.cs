@@ -86,63 +86,6 @@ namespace XboxGamingBar
             }
         }
 
-        // ---- Profiles tab quick buttons (1.9.9a) ----------------------------------------------
-
-        /// <summary>Runs the same action as the matching Quick Settings tile (tile id in Tag).</summary>
-        private void ProfileQuickButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (!(sender is FrameworkElement fe) || !(fe.Tag is string tileId)) return;
-            SimulateTileHotkeyFired(tileId);
-            // Tile actions update their controls right away or after the helper answers.
-            PaintProfileQuickButtons();
-            _ = Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Low, PaintProfileQuickButtons);
-        }
-
-        /// <summary>Shows each setting's current value; values that are "on" use the accent colour.</summary>
-        private void PaintProfileQuickButtons()
-        {
-            if (ProfileQuickButtonsGrid == null) return;
-            try
-            {
-                var accent = new SolidColorBrush(CurrentAccentColor);
-                var white = new SolidColorBrush(Windows.UI.Colors.White);
-                var muted = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0x9A, 0xA3, 0xAF));
-                void Set(TextBlock text, string value, bool on)
-                {
-                    if (text == null) return;
-                    text.Text = value;
-                    text.Foreground = on ? accent : (value == "Off" ? muted : white);
-                }
-
-                bool autoOn = AutoTDPToggle?.IsOn == true;
-                int index = TDPModeComboBox?.SelectedIndex ?? -1;
-                int spl = (int)Math.Round(CustomTDPSlowSlider?.Value ?? 15);
-                int target = (int)Math.Round(AutoTDPTargetFPSSlider?.Value ?? 60);
-                string tdp = autoOn ? "Auto"
-                    : IsCustomTdpModeSelected() ? $"Custom {spl} W"
-                    : index >= 0 && index < QuickTdpModeValues.Length ? GetLegionModeShortName(QuickTdpModeValues[index]) : "--";
-                Set(ProfileQuickTdpText, tdp, false);
-                Set(ProfileQuickAutoTdpText, autoOn ? $"{target} FPS" : "Off", autoOn);
-
-                bool fpsOn = FPSLimitToggle?.IsOn == true;
-                Set(ProfileQuickFpsText, fpsOn ? $"{(int)Math.Round(FPSLimitSlider?.Value ?? 0)} FPS" : "Off", fpsOn);
-
-                bool overlayOn = PerformanceOverlayToggle?.IsOn == true;
-                Set(ProfileQuickOverlayText, overlayOn ? "On" : "Off", overlayOn);
-
-                string[] powerModes = { "Efficiency", "Balanced", "Performance" };
-                int pm = OSPowerModeComboBox?.SelectedIndex ?? -1;
-                Set(ProfileQuickPowerModeText, pm >= 0 && pm < powerModes.Length ? powerModes[pm] : "--", false);
-
-                bool boostOn = CPUBoostToggle?.IsOn == true;
-                Set(ProfileQuickCpuBoostText, boostOn ? "On" : "Off", boostOn);
-            }
-            catch (Exception ex)
-            {
-                Logger.Debug($"PaintProfileQuickButtons failed: {ex.Message}");
-            }
-        }
-
         /// <summary>Selected segment: accent background and dark text; otherwise the default button look.</summary>
         private static void PaintSegmentButton(Button button, bool selected)
         {
@@ -181,12 +124,6 @@ namespace XboxGamingBar
                 OSPowerModeComboBox.IsEnabledChanged += (s, e) => PaintOSPowerModeButtons();
             }
             if (FPSLimitSlider != null) FPSLimitSlider.ValueChanged += (s, e) => PaintFpsLimitPresets();
-            // Profiles tab quick buttons follow the controls they mirror.
-            if (FPSLimitToggle != null) FPSLimitToggle.Toggled += (s, e) => PaintProfileQuickButtons();
-            if (FPSLimitSlider != null) FPSLimitSlider.ValueChanged += (s, e) => PaintProfileQuickButtons();
-            if (PerformanceOverlayToggle != null) PerformanceOverlayToggle.Toggled += (s, e) => PaintProfileQuickButtons();
-            if (OSPowerModeComboBox != null) OSPowerModeComboBox.SelectionChanged += (s, e) => PaintProfileQuickButtons();
-            if (CPUBoostToggle != null) CPUBoostToggle.Toggled += (s, e) => PaintProfileQuickButtons();
             PaintOSPowerModeButtons();
             PaintFpsLimitPresets();
             UpdateQuickPowerBoxes();
@@ -343,8 +280,6 @@ namespace XboxGamingBar
                 if (QuickAutoTdpTargetPanel != null) QuickAutoTdpTargetPanel.Opacity = autoOn ? 1.0 : 0.4;
                 if (QuickAutoTdpMinusButton != null) QuickAutoTdpMinusButton.IsEnabled = autoOn && target > (AutoTDPTargetFPSSlider?.Minimum ?? 30);
                 if (QuickAutoTdpPlusButton != null) QuickAutoTdpPlusButton.IsEnabled = autoOn && target < (AutoTDPTargetFPSSlider?.Maximum ?? 144);
-
-                PaintProfileQuickButtons();
             }
             catch (Exception ex)
             {

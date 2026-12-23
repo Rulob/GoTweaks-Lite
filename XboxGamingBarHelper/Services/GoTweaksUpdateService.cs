@@ -32,6 +32,9 @@ namespace XboxGamingBarHelper.Services
         private static GoTweaksUpdateResult _lastResult;
         public static GoTweaksUpdateResult LastResult => _lastResult;
 
+        private static GoTweaksUpdateResult _lastBetaResult;
+        public static GoTweaksUpdateResult LastBetaResult => _lastBetaResult;
+
         private static HttpClient CreateHttpClient()
         {
             var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
@@ -138,6 +141,7 @@ namespace XboxGamingBarHelper.Services
                 if (string.IsNullOrEmpty(compareVersion))
                     compareVersion = result.LatestVersion;
 
+                result.BundleVersion = compareVersion ?? "";
                 result.IsUpdateAvailable = IsNewer(compareVersion, currentVersion);
                 Logger.Info($"GoTweaks update check: current={currentVersion}, tag={result.LatestTag}, bundleVersion={compareVersion}, update={result.IsUpdateAvailable}, asset={result.AssetName}");
             }
@@ -148,6 +152,155 @@ namespace XboxGamingBarHelper.Services
             }
             _lastResult = result;
             return result;
+        }
+
+        /// <summary>
+        /// Checks GitHub releases for the newest non-draft pre-release (beta) and compares its
+        /// bundle version against <paramref name="currentVersion"/>. Leaves the main stable
+        /// update checker untouched.
+        /// </summary>
+        public static async Task<GoTweaksUpdateResult> CheckBetaAsync(string currentVersion)
+        {
+            var result = new GoTweaksUpdateResult
+            {
+                CurrentVersion = currentVersion ?? "",
+                IsPreRelease = true,
+            };
+
+            if (!UpdateConstants.UpdatesEnabled)
+            {
+                Logger.Info("GoTweaks beta update check skipped — no release repo configured");
+                _lastBetaResult = result;
+                return result;
+            }
+
+            try
+            {
+                string url = UpdateConstants.AllReleasesApiUrl;
+                using var response = await _http.GetAsync(url);
+                if (!response.IsSuccessStatusCode)
+                {
+                    Logger.Warn($"GoTweaks beta update check: GitHub returned HTTP {(int)response.StatusCode}");
+                    result.CheckFailed = true;
+                    _lastBetaResult = result;
+                    return result;
+                }
+                string body = await response.Content.ReadAsStringAsync();
+                result = ParseBetaReleaseFeed(body, currentVersion);
+                Logger.Info($"GoTweaks beta update check: current={currentVersion}, tag={result.LatestTag}, bundleVersion={result.BundleVersion}, update={result.IsUpdateAvailable}, asset={result.AssetName}");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"GoTweaks beta update check threw: {ex.Message}");
+                result.CheckFailed = true;
+            }
+            _lastBetaResult = result;
+            return result;
+        }
+
+        /// <summary>
+        /// Pure parser for the GitHub /releases JSON array: selects the newest non-draft
+        /// pre-release (preferring one that has a .msixbundle asset) and compares its bundle
+        /// version to <paramref name="currentVersion"/>.
+        /// </summary>
+        internal static GoTweaksUpdateResult ParseBetaReleaseFeed(string json, string currentVersion)
+        {
+            var result = new GoTweaksUpdateResult
+            {
+                CurrentVersion = currentVersion ?? "",
+                IsPreRelease = true,
+            };
+
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                result.CheckFailed = true;
+                return result;
+            }
+
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                result.CheckFailed = true;
+                return result;
+            }
+
+            JsonElement? fallbackPreRelease = null;
+            JsonElement? chosen = null;
+
+            foreach (var rel in doc.RootElement.EnumerateArray())
+            {
+                if (rel.ValueKind != JsonValueKind.Object) continue;
+                bool isDraft = rel.TryGetProperty("draft", out var d) && d.ValueKind == JsonValueKind.True;
+                bool isPre = rel.TryGetProperty("prerelease", out var p) && p.ValueKind == JsonValueKind.True;
+                if (isDraft || !isPre) continue;
+
+                if (!fallbackPreRelease.HasValue)
+                    fallbackPreRelease = rel;
+
+                if (TryFindMsixBundleAsset(rel, out _, out _))
+                {
+                    chosen = rel;
+                    break;
+                }
+            }
+
+            var target = chosen ?? fallbackPreRelease;
+            if (!target.HasValue)
+            {
+                // No pre-releases published right now — check succeeded, nothing to install.
+                return result;
+            }
+
+            var root = target.Value;
+            string tag = root.TryGetProperty("tag_name", out var t) && t.ValueKind == JsonValueKind.String
+                ? t.GetString() : "";
+            string name = root.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String
+                ? n.GetString() : "";
+            string htmlUrl = root.TryGetProperty("html_url", out var h) && h.ValueKind == JsonValueKind.String
+                ? h.GetString() : "";
+
+            result.LatestVersion = NormaliseVersion(tag);
+            result.LatestTag = tag ?? "";
+            result.ReleaseName = string.IsNullOrWhiteSpace(name) ? tag : name;
+            result.ReleasePageUrl = htmlUrl ?? "";
+
+            if (TryFindMsixBundleAsset(root, out string assetName, out string downloadUrl))
+            {
+                result.AssetName = assetName;
+                result.DownloadUrl = downloadUrl;
+            }
+
+            string compareVersion = ExtractVersionFromFileName(result.AssetName);
+            if (string.IsNullOrEmpty(compareVersion))
+                compareVersion = result.LatestVersion;
+
+            result.BundleVersion = compareVersion ?? "";
+            result.IsUpdateAvailable = IsNewer(compareVersion, currentVersion);
+            return result;
+        }
+
+        private static bool TryFindMsixBundleAsset(JsonElement releaseObj, out string assetName, out string downloadUrl)
+        {
+            assetName = "";
+            downloadUrl = "";
+            if (releaseObj.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var asset in assets.EnumerateArray())
+                {
+                    if (asset.ValueKind != JsonValueKind.Object) continue;
+                    var aname = asset.TryGetProperty("name", out var an) && an.ValueKind == JsonValueKind.String
+                        ? an.GetString() ?? "" : "";
+                    var aurl = asset.TryGetProperty("browser_download_url", out var au) && au.ValueKind == JsonValueKind.String
+                        ? au.GetString() ?? "" : "";
+                    if (aname.EndsWith(".msixbundle", StringComparison.OrdinalIgnoreCase))
+                    {
+                        assetName = aname;
+                        downloadUrl = aurl;
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         /// <summary>
@@ -302,8 +455,10 @@ namespace XboxGamingBarHelper.Services
         // System tab's manual "Check for Update") should use this to avoid claiming "you're up
         // to date" when the check couldn't actually complete.
         public bool CheckFailed { get; set; }
+        public bool IsPreRelease { get; set; }
         public string CurrentVersion { get; set; } = "";
         public string LatestVersion { get; set; } = "";
+        public string BundleVersion { get; set; } = "";
         public string LatestTag { get; set; } = "";
         public string ReleaseName { get; set; } = "";
         public string ReleasePageUrl { get; set; } = "";

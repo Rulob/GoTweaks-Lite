@@ -68,6 +68,7 @@ namespace XboxGamingBar
         public int AutoTDPTargetFPS { get; set; } = 60;
         public int AutoTDPMinTDP { get; set; } = 5;
         public int AutoTDPMaxTDP { get; set; } = 35;
+        public bool AutoTDPPauseWhenUnfocused { get; set; } = true;
     }
 
     /// <summary>
@@ -788,7 +789,7 @@ namespace XboxGamingBar
             // eGPU Global Profile override properties
             egpuConnected = new EgpuConnectedProperty();
             egpuName = new EgpuNameProperty();
-            egpuProfileEnabled = new EgpuProfileEnabledProperty(EgpuProfileOverrideToggle, this);
+            egpuProfileEnabled = new EgpuProfileEnabledProperty(null, this); // driven by the eGPU Global card header toggle
             egpuConnected.PropertyChanged += EgpuState_PropertyChanged;
             egpuName.PropertyChanged += EgpuState_PropertyChanged;
             egpuProfileEnabled.PropertyChanged += EgpuState_PropertyChanged;

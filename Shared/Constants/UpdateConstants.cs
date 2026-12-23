@@ -32,8 +32,12 @@ namespace Shared.Constants
         /// <summary>True when a release repo is configured (update checks/installs allowed).</summary>
         public static bool UpdatesEnabled => !string.IsNullOrWhiteSpace(Repo);
 
-        /// <summary>The GitHub "latest release" API endpoint, or empty when disabled.</summary>
+        /// <summary>The GitHub "latest release" API endpoint (stable releases only), or empty when disabled.</summary>
         public static string LatestReleaseApiUrl =>
             UpdatesEnabled ? $"https://api.github.com/repos/{Repo}/releases/latest" : "";
+
+        /// <summary>The GitHub releases list API endpoint (used by the Debug beta/pre-release checker).</summary>
+        public static string AllReleasesApiUrl =>
+            UpdatesEnabled ? $"https://api.github.com/repos/{Repo}/releases?per_page=15" : "";
     }
 }

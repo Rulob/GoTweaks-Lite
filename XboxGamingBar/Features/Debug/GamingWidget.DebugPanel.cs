@@ -1297,5 +1297,147 @@ namespace XboxGamingBar
                 PrepareForUninstallButton.IsEnabled = true;
             }
         }
+
+        // ---- Debug Beta (Pre-release) Update Checker --------------------------------------------
+
+        private string _betaUpdateDownloadUrl;
+        private string _betaUpdateTag;
+
+        private async void CheckBetaUpdateButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (CheckBetaUpdateButton == null || BetaUpdateStatusText == null) return;
+            try
+            {
+                CheckBetaUpdateButton.IsEnabled = false;
+                CheckBetaUpdateButton.Content = "Checking...";
+                if (InstallBetaUpdateButton != null) InstallBetaUpdateButton.Visibility = Visibility.Collapsed;
+                BetaUpdateStatusText.Text = "Checking GitHub pre-releases...";
+
+                if (!App.IsConnected)
+                {
+                    BetaUpdateStatusText.Text = "Helper not connected.";
+                    return;
+                }
+
+                var req = new Windows.Foundation.Collections.ValueSet();
+                req.Add("CheckBetaGoTweaksUpdate", true);
+                var response = await App.SendMessageAsync(req, timeoutMs: 20000);
+
+                if (response == null || !response.TryGetValue("GoTweaksBetaUpdate", out object payloadObj) || !(payloadObj is string payload))
+                {
+                    BetaUpdateStatusText.Text = "Beta check failed (no response from helper).";
+                    return;
+                }
+
+                if (!JsonObject.TryParse(payload, out var root))
+                {
+                    BetaUpdateStatusText.Text = "Beta check returned invalid data.";
+                    return;
+                }
+
+                bool checkFailed = root.TryGetValue("checkFailed", out var cf) && cf.ValueType == JsonValueType.Boolean && cf.GetBoolean();
+                if (checkFailed)
+                {
+                    BetaUpdateStatusText.Text = "Could not reach GitHub pre-releases (offline or rate-limited).";
+                    return;
+                }
+
+                string latestTag = root.TryGetValue("latestTag", out var lt) && lt.ValueType == JsonValueType.String ? lt.GetString() : "";
+                string bundleVer = root.TryGetValue("bundleVersion", out var bv) && bv.ValueType == JsonValueType.String ? bv.GetString() : "";
+                string currentVer = root.TryGetValue("currentVersion", out var cv) && cv.ValueType == JsonValueType.String ? cv.GetString() : "";
+                string downloadUrl = root.TryGetValue("downloadUrl", out var du) && du.ValueType == JsonValueType.String ? du.GetString() : "";
+                bool isAvailable = root.TryGetValue("isUpdateAvailable", out var av) && av.ValueType == JsonValueType.Boolean && av.GetBoolean();
+
+                if (string.IsNullOrWhiteSpace(latestTag))
+                {
+                    BetaUpdateStatusText.Text = $"No beta pre-releases published right now (installed: {currentVer}).";
+                    return;
+                }
+
+                _betaUpdateTag = latestTag;
+                _betaUpdateDownloadUrl = downloadUrl;
+
+                if (isAvailable && !string.IsNullOrWhiteSpace(downloadUrl))
+                {
+                    BetaUpdateStatusText.Text = $"Beta {latestTag} ({bundleVer}) available! Installed: {currentVer}.";
+                    if (InstallBetaUpdateButton != null)
+                    {
+                        InstallBetaUpdateButton.Content = $"Install {latestTag}";
+                        InstallBetaUpdateButton.Visibility = Visibility.Visible;
+                        InstallBetaUpdateButton.IsEnabled = true;
+                    }
+                }
+                else if (isAvailable)
+                {
+                    BetaUpdateStatusText.Text = $"Beta {latestTag} found, but no .msixbundle asset is attached yet.";
+                }
+                else
+                {
+                    BetaUpdateStatusText.Text = $"Up to date on beta channel (installed: {currentVer}, latest beta: {latestTag} / {bundleVer}).";
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"CheckBetaUpdateButton_Click failed: {ex.Message}");
+                BetaUpdateStatusText.Text = $"Beta check error: {ex.Message}";
+            }
+            finally
+            {
+                CheckBetaUpdateButton.Content = "Check Beta Updates";
+                CheckBetaUpdateButton.IsEnabled = true;
+            }
+        }
+
+        private async void InstallBetaUpdateButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (InstallBetaUpdateButton == null || BetaUpdateStatusText == null) return;
+            if (string.IsNullOrWhiteSpace(_betaUpdateDownloadUrl))
+            {
+                BetaUpdateStatusText.Text = "No beta download URL cached. Check again first.";
+                return;
+            }
+            try
+            {
+                InstallBetaUpdateButton.IsEnabled = false;
+                if (CheckBetaUpdateButton != null) CheckBetaUpdateButton.IsEnabled = false;
+                InstallBetaUpdateButton.Content = "Downloading...";
+                BetaUpdateStatusText.Text = $"Downloading beta {_betaUpdateTag}...";
+
+                if (!App.IsConnected)
+                {
+                    BetaUpdateStatusText.Text = "Helper not connected.";
+                    return;
+                }
+
+                var req = new Windows.Foundation.Collections.ValueSet();
+                req.Add("InstallGoTweaksUpdate", _betaUpdateDownloadUrl);
+                var response = await App.SendMessageAsync(req, timeoutMs: 180000);
+
+                string message = response == null
+                    ? "Timed out waiting for helper to download beta update."
+                    : "Installing beta update — the widget will reload when finished.";
+                if (response != null && response.TryGetValue("GoTweaksUpdateInstallResult", out object payloadObj) && payloadObj is string payload)
+                {
+                    if (JsonObject.TryParse(payload, out var root) &&
+                        root.TryGetValue("message", out var msgVal) && msgVal.ValueType == JsonValueType.String &&
+                        !string.IsNullOrWhiteSpace(msgVal.GetString()))
+                    {
+                        message = msgVal.GetString();
+                    }
+                }
+                BetaUpdateStatusText.Text = message;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"InstallBetaUpdateButton_Click failed: {ex.Message}");
+                BetaUpdateStatusText.Text = $"Beta install failed: {ex.Message}";
+            }
+            finally
+            {
+                InstallBetaUpdateButton.Content = string.IsNullOrWhiteSpace(_betaUpdateTag) ? "Install Beta" : $"Install {_betaUpdateTag}";
+                InstallBetaUpdateButton.IsEnabled = true;
+                if (CheckBetaUpdateButton != null) CheckBetaUpdateButton.IsEnabled = true;
+            }
+        }
     }
 }

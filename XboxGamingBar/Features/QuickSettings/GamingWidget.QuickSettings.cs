@@ -310,7 +310,7 @@ namespace XboxGamingBar
                             UpdateQuickPowerBoxes();
                             PaintOSPowerModeButtons();
                             PaintFpsLimitPresets();
-                            PaintProfileQuickButtons();
+                            RenderProfilesTab();
                         }
                         catch (Exception ex)
                         {

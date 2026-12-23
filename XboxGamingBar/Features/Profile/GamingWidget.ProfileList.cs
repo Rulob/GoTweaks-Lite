@@ -4,8 +4,11 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Windows.Data.Json;
+using Windows.Foundation.Collections;
 using Windows.Storage;
+using Windows.UI;
 using Windows.UI.Core;
+using Windows.UI.Text;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 using Windows.UI.Xaml.Media;
@@ -13,13 +16,19 @@ using Windows.UI.Xaml.Media.Imaging;
 
 namespace XboxGamingBar
 {
-    // Profiles tab. Since 1.9.7a the helper owns every profile (Global and per game): it applies
-    // them on game start / exit and records each setting change in the active one. The widget
-    // keeps no copy; this tab shows what the helper sends for the ProfileList request.
+    // Profiles tab. The helper owns every profile (Global, eGPU Global, and per-game): it applies
+    // them on game start / exit / eGPU dock and persists changes. Global Profile, eGPU Global
+    // Profile, and Saved Game Profiles all share one consistent expandable dropdown card design
+    // with inline gamepad-friendly controls (+/- steppers, dropdowns, toggles).
+    //
+    // Editing the currently active profile saves to XML and applies immediately to hardware;
+    // editing any inactive profile saves directly to its XML without disturbing live settings.
     public sealed partial class GamingWidget
     {
         private sealed class HelperProfileEntry
         {
+            public string Kind; // "global" | "egpu" | "game"
+            public string Key;  // unique key for tracking expanded state
             public string Name;
             public string ExePath;
             public bool IsGlobal;
@@ -35,6 +44,15 @@ namespace XboxGamingBar
         private bool profileListRefreshQueued;
         private bool profileListRefreshPending;
 
+        // Tracks which dropdown profile cards are currently expanded across re-renders.
+        private readonly HashSet<string> _expandedProfileKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Tracks which multi-profile emulator groups are expanded.
+        private readonly HashSet<string> _expandedGroupKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Monotonic edit counter so rapid +/- taps never snap back when an earlier pipe response returns.
+        private int _profileEditGeneration;
+
+        private static readonly int[] FpsPresetValues = { 0, 30, 40, 48, 60, 72, 90, 120, 144 };
+
         /// <summary>
         /// Refreshes the Profiles tab from the helper. Calls within a short window are coalesced
         /// into one request (game changes and toggles often arrive in bursts). If another refresh
@@ -49,6 +67,7 @@ namespace XboxGamingBar
                 return;
             }
             profileListRefreshQueued = true;
+            int startGen = _profileEditGeneration;
             try
             {
                 do
@@ -59,7 +78,10 @@ namespace XboxGamingBar
                     if (App.IsConnected)
                     {
                         string json = await RequestStringAsync(Shared.Enums.Function.ProfileList);
-                        if (!string.IsNullOrEmpty(json)) ParseProfileList(json);
+                        if (!string.IsNullOrEmpty(json) && _profileEditGeneration == startGen)
+                        {
+                            ParseProfileList(json);
+                        }
                     }
                 }
                 while (profileListRefreshPending && !isUnloading);
@@ -74,6 +96,7 @@ namespace XboxGamingBar
             }
 
             if (isUnloading || Dispatcher == null) return;
+            if (_profileEditGeneration != startGen) return;
             _ = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () =>
             {
                 if (isUnloading) return;
@@ -94,26 +117,35 @@ namespace XboxGamingBar
             {
                 if (item.ValueType != JsonValueType.Object) continue;
                 var o = item.GetObject();
+                bool isGlobal = o.GetNamedBoolean("global", false);
+                bool isEgpu = o.GetNamedBoolean("egpu", false);
+                string name = o.GetNamedString("name", "");
                 int fps = (int)o.GetNamedNumber("fps", 0);
                 int osPower = (int)o.GetNamedNumber("osPower", -1);
                 int overlay = (int)o.GetNamedNumber("overlay", -1);
+                string kind = isEgpu ? "egpu" : (isGlobal ? "global" : "game");
+                string key = isEgpu ? "__egpu__" : (isGlobal ? "__global__" : $"game:{name}");
+
                 list.Add(new HelperProfileEntry
                 {
-                    Name = o.GetNamedString("name", ""),
+                    Kind = kind,
+                    Key = key,
+                    Name = isEgpu ? "eGPU Global Profile" : (isGlobal ? "Global Profile" : name),
                     ExePath = o.GetNamedString("path", ""),
-                    IsGlobal = o.GetNamedBoolean("global", false),
-                    IsEgpu = o.GetNamedBoolean("egpu", false),
+                    IsGlobal = isGlobal,
+                    IsEgpu = isEgpu,
                     Use = o.GetNamedBoolean("use", false),
                     Values = new PerformanceProfile
                     {
-                        LegionPerformanceMode = (int)o.GetNamedNumber("mode", 0),
+                        LegionPerformanceMode = (int)o.GetNamedNumber("mode", 2),
                         TDP = o.GetNamedNumber("tdp", 15),
-                        TDPFast = o.GetNamedNumber("tdpFast", 15),
-                        TDPPeak = o.GetNamedNumber("tdpPeak", 15),
+                        TDPFast = o.GetNamedNumber("tdpFast", 17),
+                        TDPPeak = o.GetNamedNumber("tdpPeak", 20),
                         AutoTDPEnabled = o.GetNamedBoolean("autoTdp", false),
                         AutoTDPTargetFPS = (int)o.GetNamedNumber("autoTdpTarget", 60),
                         AutoTDPMinTDP = (int)o.GetNamedNumber("autoTdpMin", 5),
                         AutoTDPMaxTDP = (int)o.GetNamedNumber("autoTdpMax", 35),
+                        AutoTDPPauseWhenUnfocused = o.GetNamedBoolean("autoTdpPause", true),
                         CPUBoost = o.GetNamedBoolean("boost", false),
                         CPUEPP = o.GetNamedNumber("epp", 0),
                         MinCPUState = (int)o.GetNamedNumber("minState", 5),
@@ -135,93 +167,95 @@ namespace XboxGamingBar
                 && string.Equals(p.Name?.Trim(), gameName.Trim(), StringComparison.OrdinalIgnoreCase));
         }
 
+        private bool IsEntryCurrentlyActive(HelperProfileEntry entry)
+        {
+            bool egpuActiveNow = IsEgpuOverrideActive || helperEgpuOverrideActive;
+            if (entry.IsEgpu) return egpuActiveNow;
+            if (egpuActiveNow) return false;
+
+            bool perGameInUse = HasValidGame(currentGameName) && (PerGameProfileToggle?.IsOn ?? false);
+            if (!entry.IsGlobal)
+            {
+                return perGameInUse && entry.Use &&
+                    string.Equals(entry.Name?.Trim(), currentGameName?.Trim(), StringComparison.OrdinalIgnoreCase);
+            }
+
+            // Global profile is active whenever neither eGPU override nor a running game's profile is active.
+            var activeGame = perGameInUse ? FindHelperProfile(currentGameName) : null;
+            return activeGame == null || !activeGame.Use;
+        }
+
         private void RenderProfilesTab()
         {
-            if (GlobalProfileTDPModeRow == null) return; // XAML not ready yet
+            if (GlobalProfilesContainer == null) return; // XAML not ready yet
 
-            var global = helperProfiles.FirstOrDefault(p => p.IsGlobal && !p.IsEgpu)?.Values ?? new PerformanceProfile();
-            var egpu = helperProfiles.FirstOrDefault(p => p.IsEgpu)?.Values ?? new PerformanceProfile();
             bool isLegion = legionGoDetected?.Value == true;
             bool egpuConnectedNow = (egpuConnected?.Value == true) || helperEgpuConnected;
             bool egpuActiveNow = IsEgpuOverrideActive || helperEgpuOverrideActive;
             string gpuLabel = !string.IsNullOrWhiteSpace(egpuName?.Value) ? egpuName.Value : helperEgpuName;
 
-            GlobalProfileTDPModeRow.Visibility = isLegion ? Visibility.Visible : Visibility.Collapsed;
-            GlobalProfileTDPModeText.Text = GetProfileTDPModeName(global);
-            GlobalProfileTDPText.Text = GetProfileTDPText(global);
-            GlobalProfileCPUBoostText.Text = global.CPUBoost ? "On" : "Off";
-            GlobalProfileCPUEPPText.Text = $"{global.CPUEPP}";
-            GlobalProfileCPUStateText.Text = $"{global.MinCPUState}-{global.MaxCPUState}%";
-            GlobalProfileFPSLimitText.Text = GetFpsLimitText(global);
-            GlobalProfilePowerModeText.Text = GetPowerModeShortName(global.OSPowerMode);
-            GlobalProfileOverlayLevelText.Text = GetOverlayLevelShortName(global.OverlayLevel);
+            var globalEntry = helperProfiles.FirstOrDefault(p => p.IsGlobal && !p.IsEgpu) ?? new HelperProfileEntry
+            {
+                Kind = "global",
+                Key = "__global__",
+                Name = "Global Profile",
+                IsGlobal = true,
+                IsEgpu = false,
+                Use = true,
+                Values = new PerformanceProfile()
+            };
+            var egpuEntry = helperProfiles.FirstOrDefault(p => p.IsEgpu) ?? new HelperProfileEntry
+            {
+                Kind = "egpu",
+                Key = "__egpu__",
+                Name = "eGPU Global Profile",
+                IsGlobal = true,
+                IsEgpu = true,
+                Use = true,
+                Values = new PerformanceProfile { LegionPerformanceMode = 3 }
+            };
 
-            if (EgpuStatusText != null)
-            {
-                if (egpuConnectedNow)
-                {
-                    string namePart = string.IsNullOrWhiteSpace(gpuLabel) ? "eGPU" : gpuLabel;
-                    EgpuStatusText.Text = egpuActiveNow
-                        ? $"Active · {namePart} (game profiles paused)"
-                        : $"Connected · {namePart} (override off)";
-                    EgpuStatusText.Foreground = egpuActiveNow
-                        ? new SolidColorBrush(CurrentAccentColor)
-                        : new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0xB9, 0xC0, 0xCC));
-                }
-                else
-                {
-                    EgpuStatusText.Text = "No eGPU detected (connect via Thunderbolt/USB4)";
-                    EgpuStatusText.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0xA0, 0xA0, 0xA0));
-                }
-            }
-            if (EgpuProfileTDPModeRow != null)
-            {
-                EgpuProfileTDPModeRow.Visibility = isLegion ? Visibility.Visible : Visibility.Collapsed;
-                EgpuProfileTDPModeText.Text = GetProfileTDPModeName(egpu);
-                EgpuProfileTDPText.Text = GetProfileTDPText(egpu);
-                EgpuProfileCPUBoostText.Text = egpu.CPUBoost ? "On" : "Off";
-                EgpuProfileCPUEPPText.Text = $"{egpu.CPUEPP}";
-                EgpuProfileCPUStateText.Text = $"{egpu.MinCPUState}-{egpu.MaxCPUState}%";
-                EgpuProfileFPSLimitText.Text = GetFpsLimitText(egpu);
-                EgpuProfilePowerModeText.Text = GetPowerModeShortName(egpu.OSPowerMode);
-                EgpuProfileOverlayLevelText.Text = GetOverlayLevelShortName(egpu.OverlayLevel);
-            }
+            GlobalProfilesContainer.Children.Clear();
+            GlobalProfilesContainer.Children.Add(RenderProfileDropdownCard(
+                globalEntry,
+                isLegion,
+                statusLine: null,
+                secondaryBadge: egpuActiveNow ? "Paused" : null,
+                egpuConnectedNow: egpuConnectedNow,
+                egpuActiveNow: egpuActiveNow));
 
-            // Active game card: only while that game's profile is actually in use (never during eGPU override).
-            bool perGameInUse = !egpuActiveNow && HasValidGame(currentGameName) && (PerGameProfileToggle?.IsOn ?? false);
-            var active = perGameInUse ? FindHelperProfile(currentGameName) : null;
-            if (active != null)
+            string egpuStatusLine;
+            if (egpuConnectedNow)
             {
-                var g = active.Values;
-                GameProfileCard.Visibility = Visibility.Visible;
-                GameProfileTitleNoPower.Text = currentGameName;
-                GameProfileTDPModeRow.Visibility = isLegion ? Visibility.Visible : Visibility.Collapsed;
-                GameProfileTDPModeText.Text = GetProfileTDPModeName(g);
-                GameProfileTDPText.Text = GetProfileTDPText(g);
-                GameProfileCPUBoostText.Text = g.CPUBoost ? "On" : "Off";
-                GameProfileCPUEPPText.Text = $"{g.CPUEPP}";
-                GameProfileCPUStateText.Text = $"{g.MinCPUState}-{g.MaxCPUState}%";
-                GameProfileFPSLimitText.Text = GetFpsLimitText(g);
-                GameProfilePowerModeText.Text = GetPowerModeShortName(g.OSPowerMode);
-                GameProfileOverlayLevelText.Text = GetOverlayLevelShortName(g.OverlayLevel);
+                string namePart = string.IsNullOrWhiteSpace(gpuLabel) ? "eGPU" : gpuLabel;
+                egpuStatusLine = egpuActiveNow
+                    ? $"Docked · {namePart} (game profiles paused)"
+                    : $"Connected · {namePart} (override off)";
             }
             else
             {
-                GameProfileCard.Visibility = Visibility.Collapsed;
+                egpuStatusLine = "No eGPU detected (connect via Thunderbolt/USB4)";
             }
 
-            RenderSavedGameProfiles(active);
+            GlobalProfilesContainer.Children.Add(RenderProfileDropdownCard(
+                egpuEntry,
+                isLegion,
+                statusLine: egpuStatusLine,
+                secondaryBadge: egpuConnectedNow ? (egpuActiveNow ? null : "Override Off") : "Undocked",
+                egpuConnectedNow: egpuConnectedNow,
+                egpuActiveNow: egpuActiveNow));
+
+            RenderSavedGameProfiles(isLegion, egpuActiveNow);
         }
 
         // ---- Saved game profiles list -----------------------------------------------------------
 
         private bool _profileSortModeRestored;
 
-        private void RenderSavedGameProfiles(HelperProfileEntry active)
+        private void RenderSavedGameProfiles(bool isLegion, bool egpuActiveNow)
         {
             if (AllGameProfilesContainer == null) return;
 
-            // Restore the saved sort choice on first render (XAML default is "name").
             if (!_profileSortModeRestored && ProfileSortComboBox != null)
             {
                 _profileSortModeRestored = true;
@@ -244,22 +278,25 @@ namespace XboxGamingBar
 
             AllGameProfilesContainer.Children.Clear();
 
-            var games = helperProfiles.Where(p => !p.IsGlobal && p != active).ToList();
+            var games = helperProfiles.Where(p => !p.IsGlobal).ToList();
             if (games.Count == 0)
             {
-                AllGameProfilesContainer.Children.Add(new TextBlock
+                AllGameProfilesContainer.Children.Add(new Border
                 {
-                    Text = "No saved game profiles yet. Turn on Per-Game Profile while a game is running to create one.",
-                    FontSize = 12,
-                    Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 160, 160, 160)),
-                    TextWrapping = TextWrapping.Wrap,
-                    Margin = new Thickness(0, 8, 0, 0)
+                    Background = new SolidColorBrush(Color.FromArgb(255, 0x1C, 0x1F, 0x25)),
+                    CornerRadius = new CornerRadius(14),
+                    Padding = new Thickness(14),
+                    Child = new TextBlock
+                    {
+                        Text = "No saved game profiles yet. Turn on 'Use a profile for this game' while a game is running to create one.",
+                        FontSize = 12,
+                        Foreground = new SolidColorBrush(Color.FromArgb(255, 0x9A, 0xA3, 0xAF)),
+                        TextWrapping = TextWrapping.Wrap
+                    }
                 });
                 return;
             }
 
-            // Profiles for the same executable (e.g. several titles run through one emulator)
-            // share one expandable group.
             var groups = games
                 .GroupBy(p => string.IsNullOrEmpty(p.ExePath) ? p.Name : Path.GetFileNameWithoutExtension(p.ExePath),
                          StringComparer.OrdinalIgnoreCase)
@@ -272,7 +309,26 @@ namespace XboxGamingBar
 
             foreach (var group in ordered)
             {
-                AllGameProfilesContainer.Children.Add(RenderProfileGroupExpander(group.Key, group.ToList()));
+                var entries = group.OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ToList();
+                if (entries.Count == 1)
+                {
+                    // Single-profile game: render directly as one expandable editable card (no double-nesting).
+                    var entry = entries[0];
+                    string badge = !entry.Use
+                        ? "Off"
+                        : (egpuActiveNow && HasValidGame(currentGameName) &&
+                           string.Equals(entry.Name?.Trim(), currentGameName?.Trim(), StringComparison.OrdinalIgnoreCase)
+                           ? "Paused"
+                           : null);
+                    AllGameProfilesContainer.Children.Add(RenderProfileDropdownCard(
+                        entry, isLegion, statusLine: null, secondaryBadge: badge,
+                        egpuConnectedNow: false, egpuActiveNow: egpuActiveNow));
+                }
+                else
+                {
+                    // Multi-profile executable (e.g. emulator titles): group under one outer expander.
+                    AllGameProfilesContainer.Children.Add(RenderProfileGroupExpander(group.Key, entries, isLegion, egpuActiveNow));
+                }
             }
         }
 
@@ -282,7 +338,7 @@ namespace XboxGamingBar
             {
                 var tag = (ProfileSortComboBox?.SelectedItem as ComboBoxItem)?.Tag as string;
                 if (!string.IsNullOrEmpty(tag)) ApplicationData.Current.LocalSettings.Values["ProfileSortMode"] = tag;
-                RenderSavedGameProfiles(HasValidGame(currentGameName) && (PerGameProfileToggle?.IsOn ?? false) ? FindHelperProfile(currentGameName) : null);
+                RenderSavedGameProfiles(legionGoDetected?.Value == true, IsEgpuOverrideActive || helperEgpuOverrideActive);
             }
             catch (Exception ex)
             {
@@ -290,7 +346,6 @@ namespace XboxGamingBar
             }
         }
 
-        /// <summary>Wattage used by the "TDP (high → low)" sort: what the TDP line shows.</summary>
         private int GetProfileTopTdp(PerformanceProfile p)
         {
             if (p.AutoTDPEnabled == true) return p.AutoTDPMaxTDP;
@@ -302,12 +357,15 @@ namespace XboxGamingBar
             return (int)p.TDP;
         }
 
-        private Border RenderProfileGroupExpander(string groupName, List<HelperProfileEntry> entries)
+        private Border RenderProfileGroupExpander(string groupName, List<HelperProfileEntry> entries, bool isLegion, bool egpuActiveNow)
         {
             var inner = new StackPanel { Spacing = 8, Margin = new Thickness(0, 8, 0, 0) };
-            foreach (var entry in entries.OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase))
+            foreach (var entry in entries)
             {
-                inner.Children.Add(RenderProfileCard(entry));
+                string badge = !entry.Use ? "Off" : null;
+                inner.Children.Add(RenderProfileDropdownCard(
+                    entry, isLegion, statusLine: null, secondaryBadge: badge,
+                    egpuConnectedNow: false, egpuActiveNow: egpuActiveNow));
             }
 
             var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
@@ -317,142 +375,876 @@ namespace XboxGamingBar
             {
                 Text = groupName,
                 FontSize = 14,
-                FontWeight = Windows.UI.Text.FontWeights.SemiBold,
-                Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 255, 200, 100)),
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(Colors.White),
                 VerticalAlignment = VerticalAlignment.Center
             });
-            header.Children.Add(new Border
+            header.Children.Add(CreatePill($"{entries.Count} profiles",
+                Color.FromArgb(255, 0x26, 0x2A, 0x31),
+                Color.FromArgb(255, 0xB9, 0xC0, 0xCC)));
+
+            var exp = new Microsoft.UI.Xaml.Controls.Expander
             {
-                Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 60, 60, 80)),
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(8, 1, 8, 1),
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = new TextBlock
-                {
-                    Text = entries.Count == 1 ? "1 profile" : $"{entries.Count} profiles",
-                    FontSize = 11,
-                    Foreground = new SolidColorBrush(Windows.UI.Colors.White)
-                }
-            });
+                Header = header,
+                Content = inner,
+                IsExpanded = _expandedGroupKeys.Contains(groupName),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch
+            };
+            exp.Expanding += (s, a) => _expandedGroupKeys.Add(groupName);
+            exp.Collapsed += (s, a) => _expandedGroupKeys.Remove(groupName);
 
             return new Border
             {
                 Margin = new Thickness(0, 0, 0, 8),
-                Child = new Microsoft.UI.Xaml.Controls.Expander
-                {
-                    Header = header,
-                    Content = inner,
-                    IsExpanded = false,
-                    HorizontalAlignment = HorizontalAlignment.Stretch,
-                    HorizontalContentAlignment = HorizontalAlignment.Stretch
-                }
+                Child = exp
             };
         }
 
-        private Border RenderProfileCard(HelperProfileEntry entry)
+        // ---- Unified expandable, inline-editable profile card -----------------------------------
+
+        private Border RenderProfileDropdownCard(
+            HelperProfileEntry entry,
+            bool isLegion,
+            string statusLine,
+            string secondaryBadge,
+            bool egpuConnectedNow,
+            bool egpuActiveNow)
         {
-            var card = new Border
+            bool isActive = IsEntryCurrentlyActive(entry);
+            var accentColor = CurrentAccentColor;
+            var p = entry.Values;
+
+            // Live summary text inside the header — kept as a ref so inline edits update it immediately.
+            var summaryText = new TextBlock
             {
-                Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 58, 42, 26)),
-                CornerRadius = new CornerRadius(8),
-                Padding = new Thickness(12),
-                BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 58, 58, 58)),
-                BorderThickness = new Thickness(1)
+                Text = BuildProfileSummaryText(p, isLegion),
+                FontSize = 11,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 0x9A, 0xA3, 0xAF)),
+                TextTrimming = TextTrimming.CharacterEllipsis
             };
-            var stack = new StackPanel();
-            card.Child = stack;
 
-            // Title row: [icon] [name + "not in use"] [delete]
-            var titleGrid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
-            titleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            titleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            titleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            // Header layout: [icon?] [title + badge + status/summary] [optional eGPU override toggle]
+            var headerGrid = new Grid { HorizontalAlignment = HorizontalAlignment.Stretch };
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var icon = CreateGameIcon(entry.ExePath, 8);
-            if (icon != null)
+            FrameworkElement iconEl = null;
+            if (!entry.IsGlobal)
             {
-                Grid.SetColumn(icon, 0);
-                titleGrid.Children.Add(icon);
+                iconEl = CreateGameIcon(entry.ExePath, 10);
+            }
+            else
+            {
+                iconEl = new Border
+                {
+                    Width = 28,
+                    Height = 28,
+                    CornerRadius = new CornerRadius(8),
+                    Margin = new Thickness(0, 0, 10, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Background = new SolidColorBrush(Color.FromArgb(255, 0x23, 0x27, 0x2E)),
+                    Child = new FontIcon
+                    {
+                        Glyph = entry.IsEgpu ? "\uE945" : "\uE774", // Lightning / Globe (Segoe MDL2)
+                        FontSize = 14,
+                        Foreground = new SolidColorBrush(isActive ? accentColor : Color.FromArgb(255, 0xB9, 0xC0, 0xCC))
+                    }
+                };
+            }
+            if (iconEl != null)
+            {
+                Grid.SetColumn(iconEl, 0);
+                headerGrid.Children.Add(iconEl);
             }
 
-            var titleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            titleStack.Children.Add(new TextBlock
+            var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+            titleRow.Children.Add(new TextBlock
             {
                 Text = entry.Name,
-                FontSize = 13,
-                FontWeight = Windows.UI.Text.FontWeights.SemiBold,
-                Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 255, 165, 0)),
-                TextTrimming = TextTrimming.CharacterEllipsis
+                FontSize = 14,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(Colors.White),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center
             });
-            if (!entry.Use)
+            if (isActive)
             {
-                titleStack.Children.Add(new TextBlock
+                titleRow.Children.Add(CreatePill("Active", accentColor, Color.FromArgb(255, 0x0A, 0x1A, 0x24)));
+            }
+            else if (!string.IsNullOrEmpty(secondaryBadge))
+            {
+                titleRow.Children.Add(CreatePill(secondaryBadge,
+                    Color.FromArgb(255, 0x26, 0x2A, 0x31),
+                    Color.FromArgb(255, 0x9A, 0xA3, 0xAF)));
+            }
+
+            var headerTextStack = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+            headerTextStack.Children.Add(titleRow);
+            if (!string.IsNullOrEmpty(statusLine))
+            {
+                headerTextStack.Children.Add(new TextBlock
                 {
-                    Text = "Turned off (uses Global)",
-                    FontSize = 10,
-                    Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 150, 150, 150))
+                    Text = statusLine,
+                    FontSize = 11,
+                    Foreground = new SolidColorBrush(egpuActiveNow ? accentColor : Color.FromArgb(255, 0xB9, 0xC0, 0xCC)),
+                    TextTrimming = TextTrimming.CharacterEllipsis
                 });
             }
-            Grid.SetColumn(titleStack, 1);
-            titleGrid.Children.Add(titleStack);
+            headerTextStack.Children.Add(summaryText);
+            Grid.SetColumn(headerTextStack, 1);
+            headerGrid.Children.Add(headerTextStack);
 
-            var deleteButton = new Button
+            // For eGPU Global Profile: keep the "Override when docked" toggle right in the header.
+            if (entry.IsEgpu)
             {
-                Content = "🗑️",
-                FontSize = 12,
-                Width = 28,
-                Height = 28,
-                Padding = new Thickness(0),
-                Background = new SolidColorBrush(Windows.UI.Color.FromArgb(100, 255, 0, 0)),
-                Foreground = new SolidColorBrush(Windows.UI.Colors.White),
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Center,
-                Tag = entry.Name,
-                BorderBrush = new SolidColorBrush(Windows.UI.Colors.Transparent),
-                BorderThickness = new Thickness(2)
-            };
-            deleteButton.Click += DeleteProfileButton_Click;
-            deleteButton.GotFocus += (s, args) =>
-            {
-                deleteButton.BorderBrush = new SolidColorBrush(Windows.UI.Colors.White);
-                deleteButton.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 200, 50, 50));
-            };
-            deleteButton.LostFocus += (s, args) =>
-            {
-                deleteButton.BorderBrush = new SolidColorBrush(Windows.UI.Colors.Transparent);
-                deleteButton.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(100, 255, 0, 0));
-            };
-            Grid.SetColumn(deleteButton, 2);
-            titleGrid.Children.Add(deleteButton);
-            stack.Children.Add(titleGrid);
-
-            // Settings grid
-            var p = entry.Values;
-            var grid = new Grid { Margin = new Thickness(0, 4, 0, 0) };
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var rows = new List<(string Label, string Value)>();
-            if (legionGoDetected?.Value == true) rows.Add(("TDP Mode", GetProfileTDPModeName(p)));
-            rows.Add(("TDP", GetProfileTDPText(p)));
-            rows.Add(("CPU Boost", p.CPUBoost ? "On" : "Off"));
-            rows.Add(("CPU EPP", $"{p.CPUEPP}"));
-            rows.Add(("CPU State", $"{p.MinCPUState}-{p.MaxCPUState}%"));
-            rows.Add(("FPS Limit", GetFpsLimitText(p)));
-            rows.Add(("Power Mode", GetPowerModeShortName(p.OSPowerMode)));
-            rows.Add(("Overlay", GetOverlayLevelShortName(p.OverlayLevel)));
-            for (int i = 0; i < rows.Count; i++)
-            {
-                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-                var margin = new Thickness(0, i == 0 ? 0 : 3, 0, 0);
-                AddTextBlock(grid, i, 0, rows[i].Label, 10, "#AAAAAA", margin: margin);
-                AddTextBlock(grid, i, 1, rows[i].Value, 10, "#FFFFFF", margin: margin);
+                var overrideToggle = new ToggleSwitch
+                {
+                    IsOn = egpuProfileEnabled?.Value ?? true,
+                    OnContent = "",
+                    OffContent = "",
+                    MinWidth = 0,
+                    Margin = new Thickness(8, 0, 4, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                if (Resources.TryGetValue("ModernToggleStyle", out object toggleStyle) && toggleStyle is Style st)
+                {
+                    overrideToggle.Style = st;
+                }
+                overrideToggle.Toggled += (s, args) =>
+                {
+                    bool newVal = overrideToggle.IsOn;
+                    if (egpuProfileEnabled != null && egpuProfileEnabled.Value != newVal)
+                    {
+                        egpuProfileEnabled.SetValue(newVal);
+                    }
+                };
+                Grid.SetColumn(overrideToggle, 2);
+                headerGrid.Children.Add(overrideToggle);
             }
-            stack.Children.Add(grid);
 
-            return card;
+            // Expandable editable body
+            var body = BuildEditableProfileBody(entry, isLegion, isActive, summaryText);
+
+            var expander = new Microsoft.UI.Xaml.Controls.Expander
+            {
+                Header = headerGrid,
+                Content = body,
+                IsExpanded = _expandedProfileKeys.Contains(entry.Key),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(10, 6, 10, 10),
+                Background = new SolidColorBrush(Color.FromArgb(255, 0x1C, 0x1F, 0x25)),
+                BorderBrush = new SolidColorBrush(isActive
+                    ? Color.FromArgb(180, accentColor.R, accentColor.G, accentColor.B)
+                    : Color.FromArgb(30, 255, 255, 255)),
+                BorderThickness = new Thickness(isActive ? 1.5 : 1),
+                CornerRadius = new CornerRadius(14)
+            };
+            expander.Expanding += (s, a) => _expandedProfileKeys.Add(entry.Key);
+            expander.Collapsed += (s, a) => _expandedProfileKeys.Remove(entry.Key);
+
+            return new Border
+            {
+                Margin = new Thickness(0, 0, 0, 8),
+                Child = expander
+            };
         }
 
-        /// <summary>The game's icon cached by the helper (LocalCache/icons), or null.</summary>
+        private StackPanel BuildEditableProfileBody(
+            HelperProfileEntry entry,
+            bool isLegion,
+            bool isActive,
+            TextBlock summaryText)
+        {
+            var p = entry.Values;
+            var root = new StackPanel { Spacing = 8, Margin = new Thickness(0, 4, 0, 0) };
+
+            var inset = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(255, 0x23, 0x27, 0x2E)),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(12, 4, 12, 6)
+            };
+            var rows = new StackPanel();
+            inset.Child = rows;
+            root.Children.Add(inset);
+
+            void RefreshSummary() => summaryText.Text = BuildProfileSummaryText(p, isLegion);
+
+            // Contextual sub-panel for TDP limits (preset readout / Custom SPL-SPPT-FPPT / AutoTDP range)
+            var tdpDetailsPanel = new StackPanel();
+
+            void RebuildTdpDetails()
+            {
+                tdpDetailsPanel.Children.Clear();
+                bool isAuto = p.AutoTDPEnabled == true;
+                int effectiveMode = p.LegionPerformanceMode == 0 ? 2 : p.LegionPerformanceMode;
+
+                if (isAuto)
+                {
+                    TextBlock minText = null;
+                    TextBlock maxText = null;
+
+                    tdpDetailsPanel.Children.Add(CreateStepperRow(
+                        "Target FPS",
+                        () => $"{p.AutoTDPTargetFPS} FPS",
+                        delta =>
+                        {
+                            p.AutoTDPTargetFPS = ClampInt(p.AutoTDPTargetFPS + delta * 5, 30, 144);
+                            RefreshSummary();
+                            SendProfileUpdate(entry, new Dictionary<string, object> { { "autoTdpTarget", p.AutoTDPTargetFPS } });
+                        },
+                        out _));
+
+                    tdpDetailsPanel.Children.Add(CreateStepperRow(
+                        "AutoTDP Min",
+                        () => $"{p.AutoTDPMinTDP} W",
+                        delta =>
+                        {
+                            p.AutoTDPMinTDP = ClampInt(p.AutoTDPMinTDP + delta, 5, 35);
+                            if (p.AutoTDPMaxTDP < p.AutoTDPMinTDP) p.AutoTDPMaxTDP = p.AutoTDPMinTDP;
+                            if (maxText != null) maxText.Text = $"{p.AutoTDPMaxTDP} W";
+                            RefreshSummary();
+                            SendProfileUpdate(entry, new Dictionary<string, object>
+                            {
+                                { "autoTdpMin", p.AutoTDPMinTDP },
+                                { "autoTdpMax", p.AutoTDPMaxTDP }
+                            });
+                        },
+                        out minText));
+
+                    tdpDetailsPanel.Children.Add(CreateStepperRow(
+                        "AutoTDP Max",
+                        () => $"{p.AutoTDPMaxTDP} W",
+                        delta =>
+                        {
+                            p.AutoTDPMaxTDP = ClampInt(p.AutoTDPMaxTDP + delta, 5, 35);
+                            if (p.AutoTDPMinTDP > p.AutoTDPMaxTDP) p.AutoTDPMinTDP = p.AutoTDPMaxTDP;
+                            if (minText != null) minText.Text = $"{p.AutoTDPMinTDP} W";
+                            RefreshSummary();
+                            SendProfileUpdate(entry, new Dictionary<string, object>
+                            {
+                                { "autoTdpMin", p.AutoTDPMinTDP },
+                                { "autoTdpMax", p.AutoTDPMaxTDP }
+                            });
+                        },
+                        out maxText));
+
+                    tdpDetailsPanel.Children.Add(CreateToggleRow(
+                        "Pause unfocused",
+                        p.AutoTDPPauseWhenUnfocused,
+                        on =>
+                        {
+                            p.AutoTDPPauseWhenUnfocused = on;
+                            SendProfileUpdate(entry, new Dictionary<string, object> { { "autoTdpPause", on } });
+                        }));
+                }
+                else if (!isLegion || effectiveMode == 255)
+                {
+                    TextBlock splText = null;
+                    TextBlock spptText = null;
+                    TextBlock fpptText = null;
+
+                    tdpDetailsPanel.Children.Add(CreateStepperRow(
+                        isLegion ? "SPL (Sustained)" : "TDP",
+                        () => $"{(int)Math.Round(p.TDP)} W",
+                        delta =>
+                        {
+                            int spl = ClampInt((int)Math.Round(p.TDP) + delta, 5, 35);
+                            p.TDP = spl;
+                            if (p.TDPFast < spl) p.TDPFast = spl;
+                            if (p.TDPPeak < p.TDPFast) p.TDPPeak = p.TDPFast;
+                            if (spptText != null) spptText.Text = $"{(int)Math.Round(p.TDPFast)} W";
+                            if (fpptText != null) fpptText.Text = $"{(int)Math.Round(p.TDPPeak)} W";
+                            RefreshSummary();
+                            SendProfileUpdate(entry, new Dictionary<string, object>
+                            {
+                                { "tdp", (int)Math.Round(p.TDP) },
+                                { "tdpFast", (int)Math.Round(p.TDPFast) },
+                                { "tdpPeak", (int)Math.Round(p.TDPPeak) }
+                            });
+                        },
+                        out splText));
+
+                    if (isLegion)
+                    {
+                        tdpDetailsPanel.Children.Add(CreateStepperRow(
+                            "SPPT (Short Boost)",
+                            () => $"{(int)Math.Round(p.TDPFast)} W",
+                            delta =>
+                            {
+                                int sppt = ClampInt((int)Math.Round(p.TDPFast) + delta, (int)Math.Round(p.TDP), 35);
+                                p.TDPFast = sppt;
+                                if (p.TDPPeak < sppt) p.TDPPeak = sppt;
+                                if (fpptText != null) fpptText.Text = $"{(int)Math.Round(p.TDPPeak)} W";
+                                RefreshSummary();
+                                SendProfileUpdate(entry, new Dictionary<string, object>
+                                {
+                                    { "tdpFast", (int)Math.Round(p.TDPFast) },
+                                    { "tdpPeak", (int)Math.Round(p.TDPPeak) }
+                                });
+                            },
+                            out spptText));
+
+                        tdpDetailsPanel.Children.Add(CreateStepperRow(
+                            "FPPT (Peak Boost)",
+                            () => $"{(int)Math.Round(p.TDPPeak)} W",
+                            delta =>
+                            {
+                                int fppt = ClampInt((int)Math.Round(p.TDPPeak) + delta, (int)Math.Round(p.TDPFast), 35);
+                                p.TDPPeak = fppt;
+                                RefreshSummary();
+                                SendProfileUpdate(entry, new Dictionary<string, object> { { "tdpPeak", (int)Math.Round(p.TDPPeak) } });
+                            },
+                            out fpptText));
+                    }
+                }
+                else
+                {
+                    int modeIdx = Array.IndexOf(DefaultLegionModes, effectiveMode);
+                    string presetWatts = (modeIdx >= 0 && modeIdx < DefaultModeTdpValues.Length)
+                        ? $"{DefaultModeTdpValues[modeIdx]} W (preset)"
+                        : $"{(int)Math.Round(p.TDP)} W";
+                    tdpDetailsPanel.Children.Add(CreateReadOnlyRow("Firmware TDP", presetWatts));
+                }
+            }
+
+            // 1. TDP Mode dropdown
+            var tdpModeOptions = isLegion
+                ? new List<(int Tag, string Label)>
+                {
+                    (1, "Quiet (10W)"),
+                    (2, "Balanced (15W)"),
+                    (3, "Performance (20W)"),
+                    (255, "Custom"),
+                    (-1, "AutoTDP")
+                }
+                : new List<(int Tag, string Label)>
+                {
+                    (255, "Manual TDP"),
+                    (-1, "AutoTDP")
+                };
+
+            int currentTdpModeTag = (p.AutoTDPEnabled == true)
+                ? -1
+                : (isLegion ? (p.LegionPerformanceMode == 0 ? 2 : p.LegionPerformanceMode) : 255);
+
+            rows.Children.Add(CreateComboRow(
+                "TDP Mode",
+                tdpModeOptions,
+                currentTdpModeTag,
+                selectedTag =>
+                {
+                    if (selectedTag == -1)
+                    {
+                        p.AutoTDPEnabled = true;
+                        RebuildTdpDetails();
+                        RefreshSummary();
+                        SendProfileUpdate(entry, new Dictionary<string, object> { { "autoTdp", true } });
+                    }
+                    else
+                    {
+                        p.AutoTDPEnabled = false;
+                        if (isLegion) p.LegionPerformanceMode = selectedTag;
+                        RebuildTdpDetails();
+                        RefreshSummary();
+                        var fields = new Dictionary<string, object> { { "autoTdp", false } };
+                        if (isLegion) fields["mode"] = selectedTag;
+                        SendProfileUpdate(entry, fields);
+                    }
+                }));
+
+            // 2. Contextual TDP limits (preset / Custom SPL-SPPT-FPPT / AutoTDP range)
+            RebuildTdpDetails();
+            rows.Children.Add(tdpDetailsPanel);
+
+            // 3. CPU Boost toggle
+            rows.Children.Add(CreateToggleRow(
+                "CPU Boost",
+                p.CPUBoost,
+                on =>
+                {
+                    p.CPUBoost = on;
+                    RefreshSummary();
+                    SendProfileUpdate(entry, new Dictionary<string, object> { { "boost", on } });
+                }));
+
+            // 4. CPU EPP stepper (0-100, step 5)
+            rows.Children.Add(CreateStepperRow(
+                "CPU EPP",
+                () => $"{(int)Math.Round(p.CPUEPP)}",
+                delta =>
+                {
+                    p.CPUEPP = ClampInt((int)Math.Round(p.CPUEPP) + delta * 5, 0, 100);
+                    SendProfileUpdate(entry, new Dictionary<string, object> { { "epp", (int)Math.Round(p.CPUEPP) } });
+                },
+                out _));
+
+            // 5. CPU Min / Max State steppers (5-100%, step 5)
+            TextBlock minCpuText = null;
+            TextBlock maxCpuText = null;
+            rows.Children.Add(CreateStepperRow(
+                "CPU Min State",
+                () => $"{p.MinCPUState}%",
+                delta =>
+                {
+                    p.MinCPUState = ClampInt(p.MinCPUState + delta * 5, 5, 100);
+                    if (p.MaxCPUState < p.MinCPUState) p.MaxCPUState = p.MinCPUState;
+                    if (maxCpuText != null) maxCpuText.Text = $"{p.MaxCPUState}%";
+                    SendProfileUpdate(entry, new Dictionary<string, object>
+                    {
+                        { "minState", p.MinCPUState },
+                        { "maxState", p.MaxCPUState }
+                    });
+                },
+                out minCpuText));
+
+            rows.Children.Add(CreateStepperRow(
+                "CPU Max State",
+                () => $"{p.MaxCPUState}%",
+                delta =>
+                {
+                    p.MaxCPUState = ClampInt(p.MaxCPUState + delta * 5, 5, 100);
+                    if (p.MinCPUState > p.MaxCPUState) p.MinCPUState = p.MaxCPUState;
+                    if (minCpuText != null) minCpuText.Text = $"{p.MinCPUState}%";
+                    SendProfileUpdate(entry, new Dictionary<string, object>
+                    {
+                        { "minState", p.MinCPUState },
+                        { "maxState", p.MaxCPUState }
+                    });
+                },
+                out maxCpuText));
+
+            // 6. FPS Limit dropdown
+            var fpsOptions = new List<(int Tag, string Label)>();
+            int currentFps = p.FPSLimitEnabled && p.FPSLimitValue > 0 ? p.FPSLimitValue : 0;
+            bool hasCurrentFps = false;
+            foreach (int v in FpsPresetValues)
+            {
+                if (v == currentFps) hasCurrentFps = true;
+                fpsOptions.Add((v, v == 0 ? "Off" : $"{v} FPS"));
+            }
+            if (!hasCurrentFps && currentFps > 0)
+            {
+                fpsOptions.Add((currentFps, $"{currentFps} FPS"));
+                fpsOptions = fpsOptions.OrderBy(o => o.Tag).ToList();
+            }
+
+            rows.Children.Add(CreateComboRow(
+                "FPS Limit",
+                fpsOptions,
+                currentFps,
+                selectedFps =>
+                {
+                    p.FPSLimitEnabled = selectedFps > 0;
+                    p.FPSLimitValue = selectedFps;
+                    RefreshSummary();
+                    SendProfileUpdate(entry, new Dictionary<string, object> { { "fps", selectedFps } });
+                }));
+
+            // 7. Power Mode dropdown
+            var powerModeOptions = new List<(int Tag, string Label)>
+            {
+                (-1, "Unchanged"),
+                (0, "Efficiency"),
+                (1, "Balanced"),
+                (2, "Performance")
+            };
+            int currentPowerMode = (p.OSPowerMode >= 0 && p.OSPowerMode <= 2) ? p.OSPowerMode : -1;
+            rows.Children.Add(CreateComboRow(
+                "Power Mode",
+                powerModeOptions,
+                currentPowerMode,
+                selectedMode =>
+                {
+                    p.OSPowerMode = selectedMode;
+                    SendProfileUpdate(entry, new Dictionary<string, object> { { "osPower", selectedMode } });
+                }));
+
+            // 8. Overlay dropdown
+            var overlayOptions = new List<(int Tag, string Label)>
+            {
+                (-1, "Unchanged"),
+                (0, "Off"),
+                (1, "On")
+            };
+            int currentOverlay = p.OverlayLevel < 0 ? -1 : (p.OverlayLevel > 0 ? 1 : 0);
+            rows.Children.Add(CreateComboRow(
+                "Overlay",
+                overlayOptions,
+                currentOverlay,
+                selectedOverlay =>
+                {
+                    p.OverlayLevel = selectedOverlay;
+                    SendProfileUpdate(entry, new Dictionary<string, object> { { "overlay", selectedOverlay } });
+                },
+                showBottomSeparator: !entry.IsGlobal));
+
+            // 9. Saved game profile controls: Enable toggle + Delete button
+            if (!entry.IsGlobal)
+            {
+                rows.Children.Add(CreateToggleRow(
+                    "Enable for this game",
+                    entry.Use,
+                    on =>
+                    {
+                        entry.Use = on;
+                        SendProfileUpdate(entry, new Dictionary<string, object> { { "use", on } }, rerenderAfter: true);
+                    },
+                    showBottomSeparator: false));
+
+                var footerGrid = new Grid { Margin = new Thickness(2, 2, 2, 0) };
+                footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var hintText = new TextBlock
+                {
+                    Text = isActive ? "Active · edits apply live" : "Offline edit · saves for next launch",
+                    FontSize = 11,
+                    Foreground = new SolidColorBrush(Color.FromArgb(255, 0x9A, 0xA3, 0xAF)),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                Grid.SetColumn(hintText, 0);
+                footerGrid.Children.Add(hintText);
+
+                var deleteButton = new Button
+                {
+                    Content = "Delete",
+                    FontSize = 12,
+                    Height = 30,
+                    Padding = new Thickness(12, 0, 12, 0),
+                    CornerRadius = new CornerRadius(8),
+                    Background = new SolidColorBrush(Color.FromArgb(70, 220, 50, 50)),
+                    Foreground = new SolidColorBrush(Color.FromArgb(255, 0xFF, 0x9E, 0x9E)),
+                    BorderThickness = new Thickness(0),
+                    Tag = entry.Name
+                };
+                deleteButton.Click += DeleteProfileButton_Click;
+                Grid.SetColumn(deleteButton, 1);
+                footerGrid.Children.Add(deleteButton);
+
+                root.Children.Add(footerGrid);
+            }
+            else
+            {
+                root.Children.Add(new TextBlock
+                {
+                    Text = isActive
+                        ? "Active · changes apply live & save automatically"
+                        : (entry.IsEgpu
+                            ? "Offline edit · applies automatically when eGPU docks"
+                            : "Offline edit · applies when undocked / no game profile active"),
+                    FontSize = 11,
+                    Foreground = new SolidColorBrush(Color.FromArgb(255, 0x9A, 0xA3, 0xAF)),
+                    Margin = new Thickness(2, 0, 2, 0),
+                    TextWrapping = TextWrapping.Wrap
+                });
+            }
+
+            return root;
+        }
+
+        // ---- Row builders (gamepad-friendly controls) -------------------------------------------
+
+        private StackPanel CreateReadOnlyRow(string label, string value, bool showBottomSeparator = true)
+        {
+            var container = new StackPanel();
+            var grid = new Grid { Margin = new Thickness(0, 7, 0, 7) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var lbl = new TextBlock
+            {
+                Text = label,
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 0xB9, 0xC0, 0xCC)),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var val = new TextBlock
+            {
+                Text = value,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 0x9A, 0xA3, 0xAF)),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(lbl, 0);
+            Grid.SetColumn(val, 1);
+            grid.Children.Add(lbl);
+            grid.Children.Add(val);
+            container.Children.Add(grid);
+
+            if (showBottomSeparator)
+                container.Children.Add(CreateRowSeparator());
+            return container;
+        }
+
+        private StackPanel CreateStepperRow(
+            string label,
+            Func<string> getText,
+            Action<int> onStep,
+            out TextBlock valueTextBlock,
+            bool showBottomSeparator = true)
+        {
+            var container = new StackPanel();
+            var grid = new Grid { Margin = new Thickness(0, 5, 0, 5) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var lbl = new TextBlock
+            {
+                Text = label,
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 0xB9, 0xC0, 0xCC)),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(lbl, 0);
+            grid.Children.Add(lbl);
+
+            var valueText = new TextBlock
+            {
+                Text = getText(),
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(Colors.White),
+                MinWidth = 48,
+                TextAlignment = TextAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            valueTextBlock = valueText;
+
+            var minusBtn = CreateStepperButton("−");
+            minusBtn.Click += (s, e) =>
+            {
+                onStep(-1);
+                valueText.Text = getText();
+            };
+
+            var plusBtn = CreateStepperButton("+");
+            plusBtn.Click += (s, e) =>
+            {
+                onStep(1);
+                valueText.Text = getText();
+            };
+
+            var controls = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            controls.Children.Add(minusBtn);
+            controls.Children.Add(valueText);
+            controls.Children.Add(plusBtn);
+
+            Grid.SetColumn(controls, 1);
+            grid.Children.Add(controls);
+            container.Children.Add(grid);
+
+            if (showBottomSeparator)
+                container.Children.Add(CreateRowSeparator());
+            return container;
+        }
+
+        private static Button CreateStepperButton(string text)
+        {
+            return new Button
+            {
+                Content = text,
+                FontSize = 15,
+                FontWeight = FontWeights.Bold,
+                Width = 32,
+                Height = 30,
+                Padding = new Thickness(0),
+                CornerRadius = new CornerRadius(8),
+                Background = new SolidColorBrush(Color.FromArgb(255, 0x2C, 0x31, 0x3A)),
+                Foreground = new SolidColorBrush(Colors.White),
+                BorderThickness = new Thickness(0),
+                VerticalContentAlignment = VerticalAlignment.Center,
+                HorizontalContentAlignment = HorizontalAlignment.Center
+            };
+        }
+
+        private StackPanel CreateToggleRow(string label, bool initialValue, Action<bool> onChanged, bool showBottomSeparator = true)
+        {
+            var container = new StackPanel();
+            var grid = new Grid { Margin = new Thickness(0, 4, 0, 4) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var lbl = new TextBlock
+            {
+                Text = label,
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 0xB9, 0xC0, 0xCC)),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(lbl, 0);
+            grid.Children.Add(lbl);
+
+            var toggle = new ToggleSwitch
+            {
+                IsOn = initialValue,
+                OnContent = "",
+                OffContent = "",
+                MinWidth = 0,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            if (Resources.TryGetValue("ModernToggleStyle", out object toggleStyle) && toggleStyle is Style st)
+            {
+                toggle.Style = st;
+            }
+            toggle.Toggled += (s, e) => onChanged(toggle.IsOn);
+
+            Grid.SetColumn(toggle, 1);
+            grid.Children.Add(toggle);
+            container.Children.Add(grid);
+
+            if (showBottomSeparator)
+                container.Children.Add(CreateRowSeparator());
+            return container;
+        }
+
+        private StackPanel CreateComboRow(
+            string label,
+            List<(int Tag, string Label)> options,
+            int selectedTag,
+            Action<int> onChanged,
+            bool showBottomSeparator = true)
+        {
+            var container = new StackPanel();
+            var grid = new Grid { Margin = new Thickness(0, 5, 0, 5) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var lbl = new TextBlock
+            {
+                Text = label,
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 0xB9, 0xC0, 0xCC)),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(lbl, 0);
+            grid.Children.Add(lbl);
+
+            var combo = new ComboBox
+            {
+                MinWidth = 148,
+                Height = 32,
+                FontSize = 12,
+                CornerRadius = new CornerRadius(8),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            int selectIdx = 0;
+            for (int i = 0; i < options.Count; i++)
+            {
+                combo.Items.Add(new ComboBoxItem { Content = options[i].Label, Tag = options[i].Tag });
+                if (options[i].Tag == selectedTag) selectIdx = i;
+            }
+            combo.SelectedIndex = selectIdx;
+            combo.SelectionChanged += (s, e) =>
+            {
+                if (combo.SelectedItem is ComboBoxItem cbi && cbi.Tag is int tag)
+                {
+                    onChanged(tag);
+                }
+            };
+
+            Grid.SetColumn(combo, 1);
+            grid.Children.Add(combo);
+            container.Children.Add(grid);
+
+            if (showBottomSeparator)
+                container.Children.Add(CreateRowSeparator());
+            return container;
+        }
+
+        private static Border CreateRowSeparator() =>
+            new Border { Height = 1, Background = new SolidColorBrush(Color.FromArgb(28, 255, 255, 255)) };
+
+        private static Border CreatePill(string text, Color bg, Color fg) =>
+            new Border
+            {
+                Background = new SolidColorBrush(bg),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(7, 1, 7, 2),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = text,
+                    FontSize = 10,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = new SolidColorBrush(fg)
+                }
+            };
+
+        private static int ClampInt(int value, int min, int max) =>
+            value < min ? min : (value > max ? max : value);
+
+        // ---- Helper IPC: send inline profile edits ----------------------------------------------
+
+        private async void SendProfileUpdate(
+            HelperProfileEntry entry,
+            Dictionary<string, object> fields,
+            bool rerenderAfter = false)
+        {
+            int gen = ++_profileEditGeneration;
+            try
+            {
+                if (!App.IsConnected)
+                {
+                    Logger.Warn("SendProfileUpdate skipped - helper not connected");
+                    return;
+                }
+
+                var jsonObj = new JsonObject();
+                jsonObj["kind"] = JsonValue.CreateStringValue(entry.Kind ?? "game");
+                if (!entry.IsGlobal)
+                {
+                    jsonObj["name"] = JsonValue.CreateStringValue(entry.Name ?? "");
+                }
+
+                foreach (var kvp in fields)
+                {
+                    if (kvp.Value is bool b) jsonObj[kvp.Key] = JsonValue.CreateBooleanValue(b);
+                    else if (kvp.Value is int i) jsonObj[kvp.Key] = JsonValue.CreateNumberValue(i);
+                    else if (kvp.Value is double d) jsonObj[kvp.Key] = JsonValue.CreateNumberValue(d);
+                    else if (kvp.Value is string s) jsonObj[kvp.Key] = JsonValue.CreateStringValue(s);
+                }
+
+                var req = new ValueSet();
+                req.Add("UpdateProfile", jsonObj.Stringify());
+                var response = await App.SendMessageAsync(req);
+
+                if (isUnloading) return;
+                if (response != null && response.TryGetValue("ProfileList", out object listObj) && listObj is string listJson && !string.IsNullOrEmpty(listJson))
+                {
+                    // Only overwrite local cache if no newer +/- tap happened while this call was in flight.
+                    if (_profileEditGeneration == gen)
+                    {
+                        ParseProfileList(listJson);
+                        if (rerenderAfter && Dispatcher != null)
+                        {
+                            _ = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () =>
+                            {
+                                if (isUnloading) return;
+                                RenderProfilesTab();
+                                UpdateActiveProfileIndicator();
+                            });
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"SendProfileUpdate({entry.Name}) failed: {ex.Message}");
+            }
+        }
+
+        // ---- Cached game icon helper ------------------------------------------------------------
+
         private Image CreateGameIcon(string exePath, double rightMargin)
         {
             if (string.IsNullOrEmpty(exePath)) return null;
@@ -468,10 +1260,6 @@ namespace XboxGamingBar
             };
         }
 
-        /// <summary>
-        /// Path of the icon the helper's GameIconHelper cached for an exe
-        /// (LocalCache/icons/&lt;exe&gt;_&lt;md5 of path&gt;.png), or null.
-        /// </summary>
         private string TryResolveCachedIconPath(string exePath)
         {
             if (string.IsNullOrEmpty(exePath)) return null;
@@ -500,7 +1288,7 @@ namespace XboxGamingBar
             }
         }
 
-        // ---- Deleting a game profile ---------------------------------------------------------
+        // ---- Deleting a game profile ------------------------------------------------------------
 
         private void DeleteProfileButton_Click(object sender, RoutedEventArgs e)
         {
@@ -511,22 +1299,6 @@ namespace XboxGamingBar
             }
         }
 
-        /// <summary>Bin button on the active game's card.</summary>
-        private void DeleteActiveProfileButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (!HasValidGame(currentGameName))
-            {
-                Logger.Info("DeleteActiveProfileButton_Click ignored - no valid current game");
-                return;
-            }
-            Logger.Info($"Delete active profile button clicked for: {currentGameName}");
-            DeleteGameProfile(currentGameName);
-        }
-
-        /// <summary>
-        /// Deletes a game's profile in the helper (profiles/&lt;exe&gt;.xml) and the game's
-        /// widget-side controller profile, so the game starts from Global next time.
-        /// </summary>
         private void DeleteGameProfile(string gameName)
         {
             var settings = ApplicationData.Current.LocalSettings;
@@ -538,36 +1310,30 @@ namespace XboxGamingBar
             }
             settings.Values.Remove($"ControllerProfileDisabled_{gameName}");
 
-            // Turn the per-game profile off first when it's the running game's, so the helper
-            // goes back to Global before the profile disappears.
             if (string.Equals(gameName, currentGameName, StringComparison.OrdinalIgnoreCase) && PerGameProfileToggle?.IsOn == true)
             {
                 PerGameProfileToggle.IsOn = false;
             }
 
-            // ForceSetValue so deleting the same name twice still sends.
+            _expandedProfileKeys.Remove($"game:{gameName}");
             deleteGameProfile?.ForceSetValue(gameName);
             Logger.Info($"Sent DeleteGameProfile to helper for {gameName}");
             UpdateProfileDisplay();
         }
 
-        // ---- Display helpers -----------------------------------------------------------------
+        // ---- Display helpers --------------------------------------------------------------------
 
-        private static string GetFpsLimitText(PerformanceProfile p) => p.FPSLimitEnabled && p.FPSLimitValue > 0 ? $"{p.FPSLimitValue}" : "Off";
-
-        private static string GetPowerModeShortName(int mode)
+        private string BuildProfileSummaryText(PerformanceProfile p, bool isLegion)
         {
-            switch (mode)
-            {
-                case 0: return "Efficiency";
-                case 1: return "Balanced";
-                case 2: return "Performance";
-                default: return "Unchanged";
-            }
+            string tdpPart = p.AutoTDPEnabled == true
+                ? $"AutoTDP {p.AutoTDPTargetFPS}fps ({p.AutoTDPMinTDP}-{p.AutoTDPMaxTDP}W)"
+                : (isLegion
+                    ? $"{GetProfileTDPModeName(p)} {GetProfileTDPText(p)}"
+                    : $"{(int)Math.Round(p.TDP)}W");
+            string boostPart = p.CPUBoost ? "Boost On" : "Boost Off";
+            string fpsPart = p.FPSLimitEnabled && p.FPSLimitValue > 0 ? $"{p.FPSLimitValue} FPS" : "FPS Off";
+            return $"{tdpPart} · {boostPart} · {fpsPart}";
         }
-
-        // -1 = the profile never recorded the overlay (it isn't changed when the profile applies).
-        private static string GetOverlayLevelShortName(int level) => level < 0 ? "Unchanged" : level > 0 ? "On" : "Off";
 
         private static string GetLegionModeShortName(int mode)
         {
@@ -583,11 +1349,6 @@ namespace XboxGamingBar
 
         private string GetProfileTDPModeName(PerformanceProfile profile) => GetLegionModeShortName(profile.LegionPerformanceMode);
 
-        /// <summary>
-        /// The "TDP" line. Quiet / Balanced / Performance are firmware modes with their own
-        /// wattage (the stored TDP is the last Custom SPL), so show the mode's wattage there, the
-        /// Custom limits in Custom, and AutoTDP's target while it picks the wattage itself.
-        /// </summary>
         private string GetProfileTDPText(PerformanceProfile profile)
         {
             if (profile.AutoTDPEnabled == true) return $"Auto {profile.AutoTDPTargetFPS} FPS";
@@ -596,9 +1357,9 @@ namespace XboxGamingBar
                 int effectiveMode = profile.LegionPerformanceMode == 0 ? 2 : profile.LegionPerformanceMode;
                 int modeIndex = Array.IndexOf(DefaultLegionModes, effectiveMode);
                 if (modeIndex >= 0 && modeIndex < DefaultModeTdpValues.Length) return $"{DefaultModeTdpValues[modeIndex]}W";
-                if (effectiveMode == 255) return $"{profile.TDP}/{profile.TDPFast}/{profile.TDPPeak}W";
+                if (effectiveMode == 255) return $"{(int)Math.Round(profile.TDP)}/{(int)Math.Round(profile.TDPFast)}/{(int)Math.Round(profile.TDPPeak)}W";
             }
-            return $"{profile.TDP}W";
+            return $"{(int)Math.Round(profile.TDP)}W";
         }
     }
 }

@@ -243,6 +243,7 @@ namespace XboxGamingBarHelper
                 { "autoTdpTarget", p.AutoTDPTargetFPS },
                 { "autoTdpMin", p.AutoTDPMinTDP },
                 { "autoTdpMax", p.AutoTDPMaxTDP },
+                { "autoTdpPause", p.AutoTDPPauseWhenUnfocused },
                 { "boost", p.CPUBoost },
                 { "epp", p.CPUEPP },
                 { "minState", p.MinCPUState },
@@ -251,6 +252,245 @@ namespace XboxGamingBarHelper
                 { "osPower", int.TryParse(p.OSPowerMode, out int os) ? os : -1 },
                 { "overlay", p.OverlayLevel ?? -1 },
             };
+        }
+
+        private sealed class ProfileUpdateRequest
+        {
+            public string kind { get; set; } // "global" | "egpu" | "game"
+            public string name { get; set; }
+            public int? mode { get; set; }
+            public bool? autoTdp { get; set; }
+            public int? tdp { get; set; }
+            public int? tdpFast { get; set; }
+            public int? tdpPeak { get; set; }
+            public int? autoTdpTarget { get; set; }
+            public int? autoTdpMin { get; set; }
+            public int? autoTdpMax { get; set; }
+            public bool? autoTdpPause { get; set; }
+            public bool? boost { get; set; }
+            public int? epp { get; set; }
+            public int? minState { get; set; }
+            public int? maxState { get; set; }
+            public int? fps { get; set; }
+            public int? osPower { get; set; }
+            public int? overlay { get; set; }
+            public bool? use { get; set; }
+        }
+
+        /// <summary>
+        /// Updates any profile (Global, eGPU Global, or a saved game profile) directly from the
+        /// Profiles tab editor. When the edited profile is currently active, changes are both saved
+        /// and applied live to hardware; when inactive, changes save straight to its XML without
+        /// disturbing the current live settings.
+        /// </summary>
+        private static bool UpdateProfileFromWidget(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json) || profileManager == null) return false;
+
+            ProfileUpdateRequest req;
+            try
+            {
+                req = System.Text.Json.JsonSerializer.Deserialize<ProfileUpdateRequest>(json);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"UpdateProfileFromWidget: bad JSON: {ex.Message}");
+                return false;
+            }
+            if (req == null || string.IsNullOrWhiteSpace(req.kind)) return false;
+
+            string kind = req.kind.Trim().ToLowerInvariant();
+
+            lock (profileApplicationLock)
+            {
+                GameProfile target;
+                bool isActive;
+                bool isGlobalKind = kind == "global";
+                bool isEgpuKind = kind == "egpu";
+
+                if (isGlobalKind)
+                {
+                    profileManager.RefreshGlobalProfile();
+                    isActive = profileManager.CurrentProfile.IsGlobalProfile;
+                    target = isActive ? profileManager.CurrentProfile.Value : profileManager.GlobalProfile;
+                }
+                else if (isEgpuKind)
+                {
+                    profileManager.RefreshEgpuGlobalProfile();
+                    isActive = profileManager.CurrentProfile.IsEgpuGlobalProfile;
+                    target = isActive ? profileManager.CurrentProfile.Value : profileManager.EgpuGlobalProfile;
+                }
+                else if (kind == "game" && !string.IsNullOrWhiteSpace(req.name))
+                {
+                    GameProfile found = default;
+                    bool exists = false;
+                    lock (GameProfile.ProfileLock)
+                    {
+                        foreach (var kvp in profileManager.GameProfiles)
+                        {
+                            if (string.Equals(kvp.Key.Name, req.name, StringComparison.OrdinalIgnoreCase))
+                            {
+                                found = kvp.Value;
+                                exists = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!exists || !found.IsValid())
+                    {
+                        Logger.Warn($"UpdateProfileFromWidget: game profile '{req.name}' not found");
+                        return false;
+                    }
+                    var current = profileManager.CurrentProfile.Value;
+                    isActive = !current.IsAnyGlobalProfile && current.GameId.Equals(found.GameId);
+                    target = isActive ? current : found;
+                }
+                else
+                {
+                    Logger.Warn($"UpdateProfileFromWidget: unsupported kind '{req.kind}'");
+                    return false;
+                }
+
+                // Edit fields on a detached copy so we issue a single clean Save().
+                string savedPath = target.Path;
+                var savedCache = target.Cache;
+                target.Path = null;
+                target.Cache = null;
+
+                if (req.mode.HasValue && (req.mode.Value == 1 || req.mode.Value == 2 || req.mode.Value == 3 || req.mode.Value == 255))
+                    target.LegionPerformanceMode = req.mode.Value;
+
+                if (req.autoTdp.HasValue)
+                    target.AutoTDPEnabled = req.autoTdp.Value;
+
+                if (req.tdp.HasValue)
+                {
+                    int spl = Math.Max(CustomTdpMinSplW, Math.Min(CustomTdpMaxSplW, req.tdp.Value));
+                    target.TDP = spl;
+                    if (target.TDPFast < spl) target.TDPFast = spl;
+                    if (target.TDPPeak < target.TDPFast) target.TDPPeak = target.TDPFast;
+                }
+                if (req.tdpFast.HasValue)
+                {
+                    int sppt = Math.Max(target.TDP, Math.Min(CustomTdpMaxSplW, req.tdpFast.Value));
+                    target.TDPFast = sppt;
+                    if (target.TDPPeak < sppt) target.TDPPeak = sppt;
+                }
+                if (req.tdpPeak.HasValue)
+                {
+                    int fppt = Math.Max(target.TDPFast, Math.Min(CustomTdpMaxSplW, req.tdpPeak.Value));
+                    target.TDPPeak = fppt;
+                }
+
+                if (req.autoTdpTarget.HasValue)
+                    target.AutoTDPTargetFPS = Math.Max(30, Math.Min(144, req.autoTdpTarget.Value));
+                if (req.autoTdpMin.HasValue)
+                {
+                    int minW = Math.Max(CustomTdpMinSplW, Math.Min(CustomTdpMaxSplW, req.autoTdpMin.Value));
+                    target.AutoTDPMinTDP = minW;
+                    if (target.AutoTDPMaxTDP < minW) target.AutoTDPMaxTDP = minW;
+                }
+                if (req.autoTdpMax.HasValue)
+                {
+                    int maxW = Math.Max(target.AutoTDPMinTDP, Math.Min(CustomTdpMaxSplW, req.autoTdpMax.Value));
+                    target.AutoTDPMaxTDP = maxW;
+                }
+                if (req.autoTdpPause.HasValue)
+                    target.AutoTDPPauseWhenUnfocused = req.autoTdpPause.Value;
+
+                if (req.boost.HasValue)
+                    target.CPUBoost = req.boost.Value;
+                if (req.epp.HasValue)
+                    target.CPUEPP = Math.Max(0, Math.Min(100, req.epp.Value));
+                if (req.minState.HasValue)
+                {
+                    int minS = Math.Max(5, Math.Min(100, req.minState.Value));
+                    target.MinCPUState = minS;
+                    if (target.MaxCPUState < minS) target.MaxCPUState = minS;
+                }
+                if (req.maxState.HasValue)
+                {
+                    int maxS = Math.Max(target.MinCPUState, Math.Min(100, req.maxState.Value));
+                    target.MaxCPUState = maxS;
+                }
+                if (req.fps.HasValue)
+                    target.FPSLimit = Math.Max(0, req.fps.Value);
+                if (req.osPower.HasValue)
+                    target.OSPowerMode = (req.osPower.Value >= 0 && req.osPower.Value <= 2) ? req.osPower.Value.ToString() : null;
+                if (req.overlay.HasValue)
+                    target.OverlayLevel = req.overlay.Value < 0 ? (int?)null : (req.overlay.Value > 0 ? 1 : 0);
+
+                bool useChanged = false;
+                if (req.use.HasValue && !isGlobalKind && !isEgpuKind)
+                {
+                    useChanged = (target.Use != req.use.Value);
+                    target.Use = req.use.Value;
+                }
+
+                target.Path = savedPath;
+                target.Cache = savedCache;
+                target.Save();
+
+                if (isGlobalKind) profileManager.GlobalProfile = target;
+                else if (isEgpuKind) profileManager.EgpuGlobalProfile = target;
+
+                // Handle live application rules:
+                // 1) Toggling `use` on the currently running game while undocked activates or deactivates it live.
+                bool isRunningThisGame = !isGlobalKind && !isEgpuKind &&
+                    systemManager?.RunningGame?.Value.IsValid() == true &&
+                    !profileManager.IsEgpuOverrideActive &&
+                    (systemManager.RunningGame.Value.GameId.Equals(target.GameId) ||
+                     string.Equals(systemManager.RunningGame.Value.GameId.Name, target.GameId.Name, StringComparison.OrdinalIgnoreCase));
+
+                if (useChanged && isRunningThisGame)
+                {
+                    isApplyingProfile = true;
+                    try
+                    {
+                        if (target.Use)
+                        {
+                            Logger.Info($"UpdateProfile: enabling active game profile '{target.GameId.Name}' live");
+                            profileManager.CurrentProfile.SetValueSilent(target);
+                            profileManager.PerGameProfile.ForceSetValue(true);
+                            ApplyPerformanceSettings(target, defaultToCustom: true);
+                        }
+                        else
+                        {
+                            Logger.Info($"UpdateProfile: disabling active game profile '{target.GameId.Name}' — restoring Global");
+                            RestoreGlobalProfileSettings();
+                        }
+                    }
+                    finally
+                    {
+                        profileSwitchTime = DateTime.UtcNow;
+                        isApplyingProfile = false;
+                    }
+                    return true;
+                }
+
+                if (isActive)
+                {
+                    Logger.Info($"UpdateProfile: applying live edits to active profile '{target.GameId.Name}'");
+                    isApplyingProfile = true;
+                    try
+                    {
+                        profileManager.CurrentProfile.SetValueSilent(target);
+                        KeepGlobalProfileInSync();
+                        ApplyPerformanceSettings(target, defaultToCustom: !target.IsAnyGlobalProfile);
+                    }
+                    finally
+                    {
+                        profileSwitchTime = DateTime.UtcNow;
+                        isApplyingProfile = false;
+                    }
+                }
+                else
+                {
+                    Logger.Info($"UpdateProfile: saved offline edits to inactive profile '{target.GameId.Name}' (hardware unchanged)");
+                }
+
+                return true;
+            }
         }
 
         // ---- One-time import of the widget's old profile copies -------------------------------

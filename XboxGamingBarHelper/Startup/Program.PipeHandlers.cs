@@ -195,6 +195,20 @@ namespace XboxGamingBarHelper
                     return;
                 }
 
+                // Debug-only beta/pre-release update check (leaves main stable updater untouched).
+                if (pipeMsg.Extra.ContainsKey("CheckBetaGoTweaksUpdate"))
+                {
+                    await HandleCheckBetaGoTweaksUpdate(pipeMsg);
+                    return;
+                }
+
+                // Inline profile editing from the Profiles tab (Global, eGPU Global, or Saved Game).
+                if (pipeMsg.Extra.ContainsKey("UpdateProfile"))
+                {
+                    HandleUpdateProfile(pipeMsg);
+                    return;
+                }
+
                 if (pipeMsg.Extra.ContainsKey("InstallGoTweaksUpdate"))
                 {
                     await HandleInstallGoTweaksUpdate(pipeMsg);
@@ -823,6 +837,57 @@ namespace XboxGamingBarHelper
             catch (Exception ex)
             {
                 Logger.Warn($"Pipe: CheckGoTweaksUpdate threw: {ex.Message}");
+                SendPipeAck(pipeMsg.RequestId, false);
+            }
+        }
+
+        // CheckBetaGoTweaksUpdate: checks GitHub pre-releases (beta channel, Debug panel only).
+        private static async Task HandleCheckBetaGoTweaksUpdate(Shared.IPC.PipeMessage pipeMsg)
+        {
+            try
+            {
+                var result = await Services.GoTweaksUpdateService.CheckBetaAsync(helperVersion);
+                if (pipeServer != null && pipeServer.IsConnected)
+                {
+                    var response = new global::Windows.Foundation.Collections.ValueSet
+                    {
+                        { "GoTweaksBetaUpdate", result.ToJson() },
+                    };
+                    var responseMsg = Shared.IPC.PipeMessage.FromValueSet(response);
+                    responseMsg.RequestId = pipeMsg.RequestId;
+                    pipeServer.SendMessage(responseMsg.ToJson());
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"Pipe: CheckBetaGoTweaksUpdate threw: {ex.Message}");
+                SendPipeAck(pipeMsg.RequestId, false);
+            }
+        }
+
+        // UpdateProfile: updates any profile (Global, eGPU Global, or saved game) from the Profiles tab.
+        private static void HandleUpdateProfile(Shared.IPC.PipeMessage pipeMsg)
+        {
+            try
+            {
+                string payload = pipeMsg.Extra.TryGetValue("UpdateProfile", out var v) ? v?.ToString() : null;
+                bool ok = UpdateProfileFromWidget(payload);
+                string profileListJson = BuildProfileListJson();
+                if (pipeServer != null && pipeServer.IsConnected)
+                {
+                    var response = new global::Windows.Foundation.Collections.ValueSet
+                    {
+                        { "Success", ok },
+                        { "ProfileList", profileListJson },
+                    };
+                    var responseMsg = Shared.IPC.PipeMessage.FromValueSet(response);
+                    responseMsg.RequestId = pipeMsg.RequestId;
+                    pipeServer.SendMessage(responseMsg.ToJson());
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"Pipe: UpdateProfile threw: {ex.Message}");
                 SendPipeAck(pipeMsg.RequestId, false);
             }
         }
